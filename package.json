@@ -1,0 +1,25 @@
+{
+  "name": "lol-audio-unpack-web",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "npm run check && vite build && node tools/notices.mjs"
+  },
+  "dependencies": {
+    "league-tools-web": "3.0.0",
+    "lol-audio-event-semantics-web": "0.1.0",
+    "vgmstream-lite": "0.1.1",
+    "zstddec": "0.3.4"
+  },
+  "devDependencies": {
+    "prettier": "3.10.3",
+    "typescript": "7.0.2",
+    "vite": "8.4.4"
+  },
+  "prettier": {
+    "printWidth": 115,
+    "singleQuote": true
+  }
+}

@@ -1,0 +1,269 @@
+import type { EventGraph, MediaArchive } from 'league-tools-web';
+import type { Directory, Position, RawEvent, RawTrack, TrackScope } from '../../contract/v1';
+import type { Catalog, Target } from './catalog';
+import { Banks, claims, kind, maxBytes, mediaPath, pathsOf, skinIds, sorted, type Group } from './banks';
+import { eventBank, relations, type Locations } from './events';
+import { groupAudio, markOrdinary } from './sharing';
+import { annotate } from './semantics';
+
+type Clip = { track: RawTrack; verify: () => Promise<void>; read: () => Promise<Uint8Array> };
+const key = (id: number, source: string) => JSON.stringify([id, source]);
+const eventKey = (category: string, name: string, hash?: number) => JSON.stringify([category, name, hash]);
+
+function mergeEvents(groups: { skins: number[]; rows: RawEvent[] }[]) {
+  const merged = new Map<string, RawEvent>();
+  for (const { skins, rows } of groups) {
+    for (const row of rows) {
+      const signature = JSON.stringify({ ...row, targets: [...row.targets].sort() });
+      const previous = merged.get(signature);
+      if (previous) previous.skins = sorted([...previous.skins!, ...skins]);
+      else merged.set(signature, { ...row, skins });
+    }
+  }
+  return [...merged.values()];
+}
+
+export class Listing {
+  private clips = new Map<string, Clip>();
+  private banks?: Banks;
+  private graphs: EventGraph[] = [];
+  private link?: () => RawEvent[];
+  private pending?: Promise<RawEvent[]>;
+  readonly directory: Directory = { stamp: crypto.randomUUID(), tracks: [], warnings: [] };
+
+  private add(clip: Clip) {
+    const { id, source } = clip.track;
+    if (this.clips.has(key(id, source))) throw new Error('同一来源内的媒体位置不唯一 · ' + id);
+    this.clips.set(key(id, source), clip);
+    this.directory.tracks.push(clip.track);
+  }
+
+  static async open(catalog: Catalog, target: Target, scope: TrackScope, check: () => void, joint = false) {
+    const listing = new Listing();
+    try {
+      if (scope.lobby) {
+        for (const clip of await catalog.lobby(target, listing.directory.warnings!)) listing.add(clip);
+        listing.directory.events = [];
+      } else {
+        const ids = skinIds(scope.skin_ids);
+        if (!target.map) {
+          const { skins } = await catalog.details(target);
+          if (!ids.every((n) => skins.some((s) => s.skin === n))) throw new Error('该皮肤不在当前客户端中。');
+        }
+        check();
+        listing.banks = new Banks(catalog, await catalog.archives(target), check);
+        await listing.browse(listing.banks, target, ids, scope.category, joint);
+      }
+      check();
+      return listing;
+    } catch (error) {
+      listing.close();
+      throw error;
+    }
+  }
+
+  static async compare(a: Listing, b: Listing, check: () => void) {
+    await groupAudio([...a.clips.values(), ...b.clips.values()], a.directory.warnings!, check);
+  }
+
+  private async browse(banks: Banks, target: Target, ids: number[], category: string | undefined, joint: boolean) {
+    const { catalog, files, check } = banks;
+    const groups = await banks.groups(target, ids, category);
+    const paths = claims(groups);
+    const archives = new Map<string, MediaArchive[]>();
+    const positions: Locations = new Map();
+    const warnings = this.directory.warnings!;
+    const basePaths = new Set<string>(),
+      baseEvents = new Set<string>();
+    if (!joint && !target.map && !target.prime && ids.some(Boolean)) {
+      try {
+        const base = ids.includes(0) ? groups[0].units : await banks.units(target, 0);
+        for (const { bankPath, category, events } of base) {
+          for (const path of bankPath) basePaths.add(path.toLowerCase());
+          for (const { name, hash } of events) baseEvents.add(eventKey(category, name, hash));
+        }
+      } catch {
+        check();
+        warnings.push('无法核实原皮共用内容。');
+      }
+    }
+
+    for (const [path, numbers] of paths) {
+      check();
+      if (!mediaPath(path)) continue;
+      const hits = files.find(path);
+      if (!hits.length) warnings.push('缺少文件 · ' + path);
+      const opened: MediaArchive[] = [];
+      archives.set(path, opened);
+      for (const hit of hits) {
+        const source = hit.name + '/' + path;
+        let part;
+        try {
+          part = await banks.open(hit);
+        } catch (err) {
+          check();
+          warnings.push(source + ' · ' + (err as Error).message);
+          continue;
+        }
+        const { archive, records, damaged } = part;
+        opened.push(archive);
+        if (damaged.size) warnings.push('媒体目录恢复不完整 · ' + source);
+        for (const record of records) {
+          const { id, length } = record;
+          const track: RawTrack = { id, source, bytes: length, type: kind(path) };
+          if (ids.length > 1) track.skins = sorted(numbers);
+          if (basePaths.has(path.toLowerCase())) track.base = true;
+          if (damaged.has(record.offset)) track.issue = '该媒体位置恢复不完整。';
+          this.add({ track, verify: () => catalog.verify(hit.name), read: () => archive.readWem(record) });
+          const places = positions.get(id) ?? [];
+          places.push({ source, path, archive });
+          positions.set(id, places);
+        }
+      }
+    }
+
+    // 事件图按完全相同的 BIN 声明分组。各图只见本组容器，避免同号事件跨皮肤串音。
+    const loaded = new Map<string, Uint8Array>();
+    const scopes: Awaited<ReturnType<Listing['prepare']>>[] = [];
+    for (const group of groups) scopes.push(await this.prepare(banks, group, loaded, positions));
+    for (const clip of this.clips.values()) {
+      const { id, source, bytes, type, issue } = clip.track;
+      const places = positions.get(id)!;
+      if (places.length < 2) continue;
+      clip.track.multiple = true;
+      if (issue || !/\.bnk$/i.test(source) || bytes > maxBytes) continue;
+      const sample = places.find((p) => p.source === source)!;
+      const candidates = new Map<string, MediaArchive>();
+      for (const p of places) {
+        if (!/\.wpk$/i.test(p.path) || kind(p.path) !== type) continue;
+        if (
+          type === 'MUS' ||
+          scopes.some((s) => s.prefetch.get(id)?.some((paths) => paths.has(sample.path) && paths.has(p.path)))
+        )
+          candidates.set(p.source, p.archive);
+      }
+      if (!candidates.size) continue;
+      check();
+      const result = await catalog.tools.media.matchWem(id, await clip.read(), candidates);
+      if (result.matches.length) clip.track.fragment = true;
+    }
+    if (target.prime && !joint) {
+      try {
+        await markOrdinary(banks, target.prime, paths.keys(), ids, this.directory.tracks);
+      } catch {
+        check();
+        warnings.push('无法核实普通模式共用内容。');
+      } finally {
+        banks.releaseExcept(new Set([...archives.values()].flat()));
+      }
+    }
+    this.link = () => {
+      const results = scopes.map(({ group, graph, ready, visible }) => ({
+        skins: group.skins,
+        rows: relations(group.units, graph, ready, archives, visible),
+      }));
+      const rows = ids.length > 1 ? mergeEvents(results) : results[0].rows;
+      for (const row of rows) if (baseEvents.has(eventKey(row.category, row.name, row.hash))) row.base = true;
+      return rows;
+    };
+  }
+
+  private async prepare(banks: Banks, group: Group, loaded: Map<string, Uint8Array>, positions: Locations) {
+    const graph = banks.catalog.tools.events.graph();
+    this.graphs.push(graph);
+    const ready = new Set<string>();
+    const declared = pathsOf(group.units);
+    const prefetch = new Map<number, Set<string>[]>();
+    for (const path of declared) {
+      if (!eventBank.test(path)) continue;
+      banks.check();
+      try {
+        let data = loaded.get(path);
+        if (!data) {
+          const hits = banks.files.find(path);
+          if (!hits.length) throw new Error('缺少事件库');
+          const parts = await Promise.all(
+            hits.map((h) => {
+              if (h.entry.size > maxBytes) throw new Error('事件库超出读取范围。');
+              return h.wad.readEntry(h.entry);
+            }),
+          );
+          const [first, ...others] = parts;
+          if (others.some((part) => part.length !== first.length || part.some((v, i) => v !== first[i])))
+            throw new Error('同路径事件库内容不同');
+          data = first;
+          loaded.set(path, data);
+        }
+        await graph.addBank(path, data);
+        ready.add(path);
+        const linked = pathsOf(group.units.filter((u) => u.bankPath.includes(path)));
+        for (const { mediaId } of graph.prefetch(path)) {
+          const refs = prefetch.get(mediaId) ?? [];
+          refs.push(linked);
+          prefetch.set(mediaId, refs);
+        }
+      } catch (err) {
+        banks.check();
+        this.directory.warnings!.push(path + ' · ' + (err as Error).message);
+      }
+    }
+    const visible: Locations = new Map();
+    for (const [id, hits] of positions) {
+      const matches = hits.filter((hit) => declared.has(hit.path));
+      if (matches.length) visible.set(id, matches);
+    }
+    return { group, graph, ready, visible, prefetch };
+  }
+
+  async loadEvents(catalog: Catalog, target: Target) {
+    if (this.directory.events) return this.directory.events;
+    if (!this.pending) {
+      const rows = this.link!();
+      this.releaseGraph();
+      this.pending = annotate(rows, target, catalog, this.directory.warnings!).then(() => rows);
+    }
+    return (this.directory.events = await this.pending);
+  }
+
+  private releaseGraph() {
+    this.link = undefined;
+    for (const graph of this.graphs) graph.close();
+    this.graphs = [];
+  }
+
+  locate(item: Position) {
+    const clip = this.clips.get(key(item.id, item.source));
+    if (
+      !clip ||
+      clip.track.issue ||
+      item.stamp !== this.directory.stamp ||
+      (item.preferred &&
+        !this.directory.events?.some(
+          (e) => e.name === item.preferred && e.targets.some(([id, src]) => id === item.id && src === item.source),
+        ))
+    )
+      throw new Error('媒体位置已失效，请重新选择。');
+    const { track } = clip;
+    const filename = track.id + (track.lobby ? '.ogg' : '.wem');
+    return {
+      track,
+      filename,
+      verifySource: clip.verify,
+      async read() {
+        if (!track.bytes || track.bytes > maxBytes) throw new Error('原件长度超出读取范围。');
+        const data = await clip.read();
+        if (data.length !== track.bytes) throw new Error('原件长度与记录不符。');
+        if (track.lobby && new TextDecoder().decode(data.subarray(0, 4)) !== 'OggS')
+          throw new Error('大厅原件缺少 Ogg 文件头。');
+        return new Uint8Array(data);
+      },
+    };
+  }
+
+  close() {
+    this.releaseGraph();
+    this.banks?.close();
+    this.banks = undefined;
+    this.clips.clear();
+  }
+}

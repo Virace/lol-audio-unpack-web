@@ -1,0 +1,257 @@
+import type { Details, Entry, Language, Opened, RawTrack, TrackScope } from '../../contract/v1';
+import { Archives, type Tools } from './archives';
+import { champs, maps, Files } from './files';
+import { Names } from './names';
+
+const assetsRoot = 'plugins/rcp-be-lol-game-data/global/';
+export type Target = { alias: string; id?: number; map?: boolean; prime?: { alias: string; id: number } };
+
+export class Catalog {
+  private assets = new Map<string, Promise<Archives>>();
+  private targets = new Map<string, Target>();
+  private heroes = new Map<string, Entry>();
+  private names?: Names;
+  private closed = false;
+  source!: Opened;
+
+  constructor(
+    readonly tools: Tools,
+    private files: Files,
+  ) {}
+
+  packages(locale: string) {
+    if (this.closed) throw new DOMException('来源已关闭。', 'AbortError');
+    let group = this.assets.get(locale);
+    if (!group) {
+      const dir = this.files.assets;
+      const paths = this.files
+        .list(dir)
+        .filter((name) => name.toLowerCase().startsWith(locale.toLowerCase() + '-assets'))
+        .map((name) => dir + '/' + name);
+      group = Archives.open(this.files, paths, this.tools);
+      this.assets.set(locale, group);
+    }
+    return group;
+  }
+
+  async metadata<T>(locale: string, path: string): Promise<T> {
+    const group = await this.packages(locale);
+    const { wad, entry } = group.unique(assetsRoot + locale + '/v1/' + path + '.json');
+    if (entry.size > 16 * 1024 ** 2) throw new Error('资料过大 · ' + path);
+    return JSON.parse(new TextDecoder().decode(await wad.readEntry(entry)));
+  }
+
+  async connect(ref: string, preferred: string | undefined, classic: string, check?: () => void) {
+    const builds = await this.files.versions();
+    const locales = this.files.locales();
+    if (preferred && !locales.includes(preferred)) throw new Error('客户端未安装指定的音频语言。');
+    const locale = preferred || (locales.includes('zh_CN') ? 'zh_CN' : locales[0]);
+    const available = (language: string) => this.files.has(this.files.assets + '/' + language + '-assets.wad');
+    const metadata = available(locale) ? locale : 'default';
+    if (available(metadata)) {
+      const group = await this.packages(metadata);
+      if (group.find(assetsRoot + metadata + '/v1/champion-summary.json').length)
+        this.names = await Names.open(this.metadata.bind(this), metadata, available);
+    }
+    const entries: Entry[] = [];
+    if (this.names) {
+      for (const hero of this.names.source.heroes.values()) {
+        const { id, alias } = hero;
+        if (id <= 0 || !/^[a-z0-9]+$/i.test(alias) || !this.files.has(champs + '/' + alias + '.wad.client'))
+          continue;
+        if (this.targets.has(alias)) throw new Error('重复的英雄标识 · ' + alias);
+        this.targets.set(alias, { id, alias });
+        const entry = this.names.champion(hero);
+        this.heroes.set(alias, entry);
+        entries.push(entry);
+      }
+      // 经典英雄可能使用完全不同的普通别名。名单、详情和普通根包都核实后才显示入口。
+      for (const hero of this.names.source.heroes.values()) {
+        const { id, alias } = hero;
+        if (id <= 0 || !/^jade_[a-z0-9]+$/i.test(alias) || !this.heroes.size) continue;
+        check?.();
+        const prime = await this.names.prime(hero).catch(() => undefined);
+        if (!prime || this.heroes.get(prime.alias)?.number !== prime.id) continue;
+        if (this.targets.has(alias)) throw new Error('重复的英雄标识 · ' + alias);
+        this.targets.set(alias, { id, alias, prime: { alias: prime.alias, id: prime.id } });
+        const entry = this.names.champion(hero);
+        entries.push({
+          ...entry,
+          name: entry.name + ' · 经典',
+          special: classic,
+          prime_id: prime.id,
+          prime_alias: prime.alias,
+        });
+      }
+    } else {
+      // 缺少资料包时只用根包定位原皮，不把文件名当作已核实的互动对象名单。
+      for (const file of this.files.list(champs)) {
+        const alias = /^([a-z0-9]+)\.wad\.client$/i.exec(file)?.[1];
+        if (!alias) continue;
+        this.targets.set(alias, { alias });
+        entries.push({ group: 'champion', id: alias, name: alias });
+      }
+    }
+    entries.sort((a, b) => a.id.localeCompare(b.id));
+    for (const file of this.files.list(maps)) {
+      const match = /^(Common|Map(\d+))\.wad\.client$/i.exec(file);
+      if (!match) continue;
+      const id = Number(match[2] || 0);
+      const key = 'map:' + id;
+      if (this.targets.has(key)) throw new Error('重复的地图标识 · ' + key);
+      this.targets.set(key, { alias: match[1], id, map: true });
+      entries.push(
+        this.names?.map(id) ?? { group: 'map', id: key, number: id, name: id ? '地图 ' + id : '公共资源' },
+      );
+    }
+    if (!entries.length) throw new Error('未找到可核实的英雄或地图资源包。');
+    this.source = {
+      source_ref: ref,
+      source_stamp: crypto.randomUUID(),
+      label: this.files.rootName,
+      builds,
+      locale,
+      locales,
+      metadata_locale: this.names ? metadata : null,
+      name_locales: this.names?.locales() ?? { source: null },
+      entries,
+    };
+    return structuredClone(this.source);
+  }
+
+  validate(scope: TrackScope) {
+    const { source_ref, source_stamp, locale } = this.source;
+    if (
+      this.closed ||
+      scope.source_ref !== source_ref ||
+      scope.source_stamp !== source_stamp ||
+      scope.locale !== locale ||
+      scope.client !== undefined ||
+      scope.library !== undefined
+    )
+      throw new Error('来源已失效，请重新选择。');
+  }
+
+  target(scope: TrackScope) {
+    this.validate(scope);
+    const key = scope.map === undefined ? scope.champion : 'map:' + scope.map;
+    const target = key && this.targets.get(key);
+    if (
+      !target ||
+      (target.map && (scope.champion !== undefined || scope.map !== target.id)) ||
+      (scope.lobby
+        ? target.map || scope.category !== 'Lobby' || scope.skin_ids !== undefined
+        : scope.category !== undefined && !(scope.map === 0 && scope.category === 'ITEMS_Global')) ||
+      (target.map && scope.skin_ids !== undefined) ||
+      (scope.skin_ids !== undefined &&
+        (!Array.isArray(scope.skin_ids) || scope.skin_ids.some((n) => !Number.isInteger(n) || n < 0 || n > 999)))
+    )
+      throw new Error('来源或查询范围无效，请重新选择。');
+    return target;
+  }
+
+  async details(target: Target): Promise<Details> {
+    if (target.map) return { skins: [], abilities: {} };
+    if (!this.names || !target.id) return { skins: [{ skin: 0, name: '原皮肤' }], abilities: {} };
+    return (await this.names.details(target.id)).details;
+  }
+
+  nameLanguage(lang: Language) {
+    return this.names?.language(lang);
+  }
+
+  async skinNumbers(target: Target) {
+    if (!this.names || !target.id) throw new Error('缺少完整的皮肤名单。');
+    return this.names.skinNumbers(target.id);
+  }
+
+  async linkedSkins(target: Target) {
+    if (!this.names || !target.prime || !target.id) throw new Error('无法核实经典模式。');
+    const base = await this.names.details(target.prime.id);
+    const variant = await this.names.details(target.id);
+    const links = new Map<number, number>();
+    for (const [number, { row }] of variant.skins) {
+      const id = row.relatedPrimeItemId;
+      if (id === undefined || !row.relatedPrimeContentId) continue;
+      const skin = base.skins.get(id % 1000)?.row;
+      if (skin?.id === id && skin.contentId === row.relatedPrimeContentId) links.set(number, id % 1000);
+    }
+    return links;
+  }
+
+  aliases() {
+    return [...this.heroes.keys()];
+  }
+
+  subject(alias: string, number?: number) {
+    const entry = this.heroes.get(alias);
+    return entry && this.names?.subject(entry, number);
+  }
+
+  async archives(target: Target) {
+    const dir = (target.map ? maps : champs) + '/';
+    const language = this.source.locale;
+    const alias = target.prime?.alias ?? target.alias;
+    const paths = [dir + alias + '.wad.client', dir + alias + '.' + language + '.wad.client'];
+    if (!this.files.has(paths[1])) throw new Error('该对象没有 ' + language + ' 语言包，请切换语言。');
+    if (target.map && target.id && this.files.has(dir + 'Common.wad.client')) {
+      paths.push(dir + 'Common.wad.client');
+      const common = dir + 'Common.' + language + '.wad.client';
+      if (this.files.has(common)) paths.push(common);
+    }
+    return Archives.open(this.files, paths, this.tools);
+  }
+
+  // 已解压的条目可能命中缓存。交付与试听前重新打开原始 WAD，核对版本和读权限。
+  async verify(path: string) {
+    await this.files.open(path);
+  }
+
+  async lobby(target: Target, warnings: string[]) {
+    const id = target.id;
+    if (!id) {
+      warnings.push('缺少英雄编号资料，无法核实大厅音频。');
+      return [];
+    }
+    const lang = this.source.locale === 'en_US' ? 'default' : this.source.locale;
+    const groups = await Promise.all([...new Set(['default', lang])].map((locale) => this.packages(locale)));
+    const parts = [
+      ['champion-choose-vo', 'choose'],
+      ['champion-ban-vo', 'ban'],
+      ['champion-sfx-audios', 'sfx'],
+    ] as const;
+    return parts.flatMap(([folder, lobby]) => {
+      const locale = lobby === 'sfx' ? 'default' : lang;
+      const prefix = assetsRoot + locale + '/v1/' + folder + '/';
+      for (const asset_id of target.prime ? [id, target.prime.id] : [id]) {
+        const path = prefix + asset_id + '.ogg';
+        const hits = groups.flatMap((group) => group.find(path));
+        if (hits.length > 1) throw new Error('大厅原件有多个来源 · ' + path);
+        if (!hits[0]?.entry.size) continue;
+        const { name, wad, entry } = hits[0];
+        const track: RawTrack = {
+          id,
+          asset_id,
+          position: JSON.stringify([this.source.source_stamp, name, path]),
+          source: name + '/' + path,
+          bytes: entry.size,
+          type: lobby === 'sfx' ? 'SFX' : 'VO',
+          lobby,
+        };
+        return [{ track, verify: () => this.verify(name), read: () => wad.readEntry(entry) }];
+      }
+      warnings.push('未找到大厅音频 · ' + prefix + id + '.ogg');
+      return [];
+    });
+  }
+
+  close() {
+    this.closed = true;
+    for (const group of this.assets.values())
+      void group.then(
+        (g) => g.close(),
+        () => {},
+      );
+    this.assets.clear();
+  }
+}

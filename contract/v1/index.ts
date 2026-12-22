@@ -1,0 +1,172 @@
+/** v1 只约定业务数据和页面适配器的调用方式，不要求 React、HTTP 或本机路径。 */
+import type {
+  Details,
+  Directory,
+  ErrorRecord,
+  ExportFormat,
+  LocalSource,
+  MediaQuery,
+  Operations,
+  SampleFormat,
+  SelectionItem,
+  StartQuery,
+  Task,
+  TrackScope,
+} from './operations';
+import type { PreviewCapabilities, PreviewInput, PreviewSession } from './playback';
+
+export type * from './operations';
+export type * from './playback';
+
+export type Language = 'zh' | 'en';
+export interface Cancellation {
+  readonly aborted: boolean;
+  throwIfAborted(): void;
+  addEventListener(type: 'abort', callback: () => void, options?: { once?: boolean }): void;
+  removeEventListener(type: 'abort', callback: () => void): void;
+}
+/** 窗口实际传入 AbortSignal，跨线程实现应把取消转换为自己的请求号。 */
+export interface CallContext {
+  language: Language;
+  request_id: string;
+  signal: Cancellation;
+}
+
+export type Feature =
+  | 'profile'
+  | 'setup'
+  | 'library'
+  | 'favorites'
+  | 'batch'
+  | 'tasks'
+  | 'cancel'
+  | 'history'
+  | 'reports'
+  | 'migration'
+  | 'diagnostics'
+  | 'picker'
+  | 'folder'
+  | 'portraits'
+  | 'cover'
+  | 'skinArt'
+  | 'gameNames'
+  | 'parameters'
+  | 'autoSave'
+  | 'sharing'
+  | 'family'
+  | 'multiSkin'
+  | 'lobby'
+  | 'items'
+  | 'ownership'
+  | 'locate'
+  | 'relations'
+  | 'exportPreview'
+  | 'saveSingle'
+  | 'retry';
+
+export interface Capabilities {
+  sources: ('game' | 'library')[];
+  targets: ('champion' | 'map' | 'item')[];
+  selection: 'listing' | 'session';
+  preview: PreviewCapabilities;
+  delivery: {
+    targets: ('download' | 'directory' | 'task')[];
+    formats: ExportFormat[];
+    samples?: SampleFormat[];
+    multiple?: boolean;
+  };
+  features?: Feature[];
+}
+
+export type ResourceVersion = { format: number; revision: string };
+export interface Description {
+  api: { major: number; minor: number };
+  backend: { name: string; version: string };
+  resources: ResourceVersion;
+  capabilities: Capabilities;
+}
+type Aliases = Record<string, string[]>;
+export type Resources = ResourceVersion & {
+  hero_keywords: { classic: Record<string, string>; keywords: Record<string, string> };
+  search_terms: Record<
+    'heroes' | 'tags' | 'media' | 'related' | 'saved' | 'mapNames' | 'items' | 'itemActions',
+    Aliases
+  >;
+  skill_terms: Aliases & { R: string[] };
+  labels: Record<string, Record<Language, string>>;
+  messages: Record<string, Partial<Record<Language, string>>>;
+};
+
+/** drop 的句柄在当前事件轮次取得。只由页面适配器解读，不能传入 HTTP。 */
+export type ChooseInput = { kind: 'pick' } | { kind: 'drop'; handle: Promise<unknown> };
+export type SourceChoice = { status: 'chosen'; source_ref: string; locale?: string; locales?: string[] };
+export type Authorization =
+  | {
+      status: 'needs_action';
+      action: 'read' | 'write';
+      request_ref: string;
+      reason?: string;
+      message_key?: string;
+    }
+  | ({
+      status: 'cancelled' | 'denied' | 'revoked' | 'unsupported' | 'invalid' | 'unavailable' | 'expired';
+    } & ErrorRecord);
+export type OpenInput = { source_ref: string; locale?: string };
+export type Opened = Omit<LocalSource, 'scope'> & { source_ref: string };
+export type Position = SelectionItem & { stamp: string };
+export type DirectDelivery = {
+  target: 'download' | 'directory';
+  items: Position[];
+  format: ExportFormat;
+  sample_format?: SampleFormat;
+  naming_language: Language;
+  name_language?: Language | 'audio';
+  submission: string;
+};
+export type DeliveryInput = DirectDelivery | { target: 'task'; task: StartQuery };
+export type DeliveryResult =
+  | { status: 'download_started'; count: number }
+  | {
+      status: 'written';
+      count: number;
+      results: ({ status: 'ok' | 'failed' | 'skipped' | 'cancelled'; name?: string } & ErrorRecord)[];
+    }
+  | { status: 'accepted'; task: Task };
+export type Continuation = { request_ref: string; action: 'read' | 'write' };
+
+/** 本机可选操作沿用实际字段，仅适配器关心 HTTP 路由和传输。 */
+export type ExtensionName = Exclude<
+  keyof Operations,
+  'open' | 'details' | 'media' | 'pcm' | 'start' | 'preview' | 'waveform' | 'preview-save' | 'release'
+>;
+export type MethodName<S extends string> = S extends `${infer A}-${infer B}`
+  ? `${A}${Capitalize<MethodName<B>>}`
+  : S;
+export type Extensions<Binary = Uint8Array> = {
+  [K in ExtensionName as MethodName<K>]?: (
+    input: Operations<Binary>[K]['input'],
+    context: CallContext,
+  ) => Promise<Operations<Binary>[K]['output']>;
+};
+
+export interface Backend<Binary = Uint8Array> {
+  describe(context: CallContext): Promise<Description>;
+  resources(input: { revision: string }, context: CallContext): Promise<Resources>;
+  /** 没有本机 setup 时必需。直接在点击或释放拖放的事件中调用。 */
+  chooseSource?(input: ChooseInput, context: CallContext): Promise<SourceChoice | Authorization>;
+  continueAction?(
+    input: Continuation,
+    context: CallContext,
+  ): Promise<SourceChoice | DeliveryResult | Authorization>;
+  open(input: OpenInput, context: CallContext): Promise<Opened>;
+  details(input: TrackScope, context: CallContext): Promise<Details>;
+  media(input: MediaQuery, context: CallContext): Promise<Directory | { unchanged: true; stamp: string }>;
+  openPreview(input: PreviewInput, context: CallContext): PreviewSession;
+  deliver(input: DeliveryInput, context: CallContext): Promise<DeliveryResult | Authorization>;
+  extensions?: Extensions<Binary>;
+  close(): void;
+}
+export interface Workbench {
+  readonly ready: Promise<void>;
+  close(): void;
+}

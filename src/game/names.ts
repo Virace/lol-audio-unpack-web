@@ -1,0 +1,303 @@
+import type { Details, Entry, Language, Localized, NameLocales, Subject } from '../../contract/v1';
+
+type RecordId = { id: number; contentId?: string };
+type Hero = RecordId & { alias: string; name: string; description: string };
+type MapName = RecordId & { name: string; mapStringId: string };
+type Linked = RecordId & { relatedPrimeItemId?: number; relatedPrimeContentId?: string };
+export type Skin = Linked & {
+  name: string;
+  chromas?: Skin[];
+  skinLines?: { id: number }[];
+  splashPath?: string;
+  uncenteredSplashPath?: string;
+  loadScreenPath?: string;
+  tilePath?: string;
+  chromaPath?: string;
+};
+type Spell = { spellKey: string; name: string; abilityIconPath?: string };
+export type Data = Hero & Linked & { skins: Skin[]; spells: Spell[]; passive?: Spell };
+type Read = <T>(language: string, path: string) => Promise<T>;
+type Text = { name: string; title?: string };
+type Profile = { details: Details; lines: Map<number, number[]>; skins: ReturnType<typeof indexDetails>['skins'] };
+type Table = {
+  language: string;
+  heroes: Map<number, Hero>;
+  maps: Map<number, MapName>;
+  modes: Map<number, string>;
+  lines?: Promise<Map<number, Text>>;
+};
+
+export function unique<T extends RecordId>(rows: T[]) {
+  const result = new Map<number, T>();
+  const seen = new Set<number>();
+  for (const row of rows) {
+    if (!Number.isInteger(row?.id)) continue;
+    if (seen.has(row.id)) result.delete(row.id);
+    else result.set(row.id, row);
+    seen.add(row.id);
+  }
+  return result;
+}
+
+export function matches<T extends RecordId>(a: RecordId, b: T | undefined): b is T {
+  return (
+    !!b &&
+    a.id === b.id &&
+    (!a.contentId || !b.contentId || a.contentId.toLowerCase() === b.contentId.toLowerCase())
+  );
+}
+
+function heroName(hero: Hero, language: string): Text {
+  const { name, description } = hero;
+  return language === 'zh_CN' && description ? { name: description, title: name } : { name, title: description };
+}
+
+export function indexDetails(data: Data, hero: Hero) {
+  if (!matches(hero, data) || data.alias.toLowerCase() !== hero.alias.toLowerCase())
+    throw new Error('皮肤详情和英雄名单不一致。');
+  const skins = new Map<number, { row: Skin; parent?: number }>();
+  function add(row: Skin, parent?: number) {
+    const number = row.id - hero.id * 1000;
+    if (!Number.isInteger(row.id) || number < 0 || number > 999 || skins.has(number))
+      throw new Error('无法核实皮肤编号 · ' + row.id);
+    skins.set(number, { row, parent });
+    return number;
+  }
+  for (const row of data.skins) {
+    const parent = add(row);
+    for (const chroma of row.chromas ?? []) add(chroma, parent);
+  }
+  if (skins.get(0)?.parent !== undefined || !skins.has(0)) throw new Error('未找到原皮肤 · ' + hero.alias);
+  const spells = new Map<string, Spell>();
+  const seen = new Set<string>();
+  for (const spell of data.spells ?? []) {
+    const key = spell?.spellKey?.toUpperCase();
+    if (!key) continue;
+    if (seen.has(key)) spells.delete(key);
+    else if (spell.name) spells.set(key, spell);
+    seen.add(key);
+  }
+  if (data.passive?.name) spells.set('P', data.passive);
+  return { skins, spells };
+}
+
+async function table(read: Read, language: string): Promise<Table> {
+  const heroes = unique(await read<Hero[]>(language, 'champion-summary'));
+  const maps = await read<MapName[]>(language, 'maps')
+    .then(unique)
+    .catch(() => new Map<number, MapName>());
+  const modes = new Map<number, string>();
+  type Mode = { isDefault: boolean; gameModeName: string };
+  const groups = await read<Record<string, Mode[]>>(language, 'map-assets/map-assets').catch(() => ({}));
+  for (const [id, rows] of Object.entries(groups)) {
+    if (!Array.isArray(rows)) continue;
+    const choices = rows.filter((row) => row?.isDefault === true);
+    if (choices.length === 1 && choices[0].gameModeName) modes.set(Number(id), choices[0].gameModeName);
+  }
+  return { language, heroes, maps, modes };
+}
+
+const locale = (language: string) => (language === 'default' ? 'en_US' : language);
+
+/** 每次打开来源重建。只用本次安装中核实过的对应记录补译名，原始语言决定对象身份。 */
+export class Names {
+  private translations = new Map<Language, Table>();
+  private profiles = new Map<number, Promise<Profile>>();
+  private numbers = new Map<number, number[]>();
+
+  private constructor(
+    private read: Read,
+    readonly source: Table,
+  ) {}
+
+  static async open(read: Read, language: string, available: (language: string) => boolean) {
+    const source = await table(read, language);
+    const names = new Names(read, source);
+    for (const lang of ['zh', 'en'] as const) {
+      const options = lang === 'zh' ? ['zh_CN'] : language.startsWith('en_') ? [language] : ['default', 'en_US'];
+      for (const option of options) {
+        if (!available(option)) continue;
+        const other = option === language ? source : await table(read, option).catch(() => undefined);
+        if (!other || ![...source.heroes.values()].some((h) => h.id > 0 && names.translation(h, other))) continue;
+        names.translations.set(lang, other);
+        break;
+      }
+    }
+    return names;
+  }
+
+  locales() {
+    const languages: NameLocales = { source: locale(this.source.language) };
+    for (const [lang, table] of this.translations) languages[lang] = locale(table.language);
+    return languages;
+  }
+
+  language(lang: Language) {
+    return this.translations.get(lang)?.language;
+  }
+
+  async prime(hero: Hero) {
+    const data = await this.read<Data>(this.source.language, 'champions/' + hero.id);
+    if (!hero.contentId || hero.contentId !== data.contentId || data.id !== hero.id || data.alias !== hero.alias)
+      return;
+    if (data.relatedPrimeItemId === undefined) return;
+    const prime = this.source.heroes.get(data.relatedPrimeItemId);
+    if (!prime?.contentId || prime.contentId !== data.relatedPrimeContentId) return;
+    this.numbers.set(hero.id, [...indexDetails(data, hero).skins.keys()]);
+    return prime;
+  }
+
+  // 跨对象定位只需序号。避免为全名单加载两套译名、技能及皮肤原画资料。
+  async skinNumbers(id: number) {
+    let numbers = this.numbers.get(id);
+    if (!numbers) {
+      const data = await this.read<Data>(this.source.language, 'champions/' + id);
+      numbers = [...indexDetails(data, this.source.heroes.get(id)!).skins.keys()];
+      this.numbers.set(id, numbers);
+    }
+    return numbers;
+  }
+
+  private translation(hero: Hero, table: Table) {
+    const other = table.heroes.get(hero.id);
+    if (matches(hero, other) && hero.alias === other.alias) return heroName(other, table.language);
+  }
+
+  champion(hero: Hero): Entry {
+    const localized: Localized = {};
+    for (const [lang, table] of this.translations) {
+      const text = this.translation(hero, table);
+      if (text?.name) localized[lang] = text;
+    }
+    return {
+      group: 'champion',
+      id: hero.alias,
+      number: hero.id,
+      ...heroName(hero, this.source.language),
+      localized,
+    };
+  }
+
+  map(number: number): Entry {
+    const row = this.source.maps.get(number);
+    const entry: Entry = {
+      group: 'map',
+      id: 'map:' + number,
+      number,
+      name: number ? row?.name || '地图 ' + number : '公共资源',
+    };
+    if (!number || !row) return entry;
+    const title = this.source.modes.get(number);
+    if (title && title !== entry.name) entry.title = title;
+    entry.localized = {};
+    for (const [lang, table] of this.translations) {
+      const other = table.maps.get(number);
+      if (!matches(row, other) || row.mapStringId !== other.mapStringId || !other.name) continue;
+      const mode = table.modes.get(number);
+      entry.localized[lang] = { name: other.name, ...(mode && mode !== other.name && { title: mode }) };
+    }
+    return entry;
+  }
+
+  private async profile(hero: Hero): Promise<Profile> {
+    const load = async (t: Table) => indexDetails(await this.read<Data>(t.language, 'champions/' + hero.id), hero);
+    const main = await load(this.source);
+    const skins: Details['skins'] = [];
+    const abilities: Record<string, string> = {};
+    const ability_names: Localized<Record<string, string>> = {};
+    const lines = new Map<number, number[]>();
+    for (const [skin, { row, parent }] of main.skins) {
+      skins.push({
+        skin,
+        id: row.id,
+        name: row.name,
+        parent: skin ? hero.id * 1000 + (parent ?? 0) : null,
+        localized: {},
+      });
+      if (Array.isArray(row.skinLines))
+        lines.set(skin, row.skinLines.map((line) => line?.id).filter(Number.isInteger));
+    }
+    for (const [key, spell] of main.spells) abilities[key] = spell.name;
+    for (const [lang, table] of this.translations) {
+      if (!this.translation(hero, table)) continue;
+      const data = table === this.source ? main : await load(table).catch(() => undefined);
+      if (!data) continue;
+      const labels: Record<string, string> = {};
+      for (const [key, spell] of data.spells) {
+        const base = main.spells.get(key);
+        if (base && base.abilityIconPath === spell.abilityIconPath) labels[key] = spell.name;
+      }
+      ability_names[lang] = labels;
+      for (const skin of skins) {
+        const other = data.skins.get(skin.skin);
+        if (
+          other &&
+          other.parent === main.skins.get(skin.skin)!.parent &&
+          matches(main.skins.get(skin.skin)!.row, other.row) &&
+          other.row.name
+        )
+          skin.localized![lang] = { name: other.row.name };
+      }
+    }
+    skins.sort((a, b) => a.skin - b.skin);
+    this.numbers.set(
+      hero.id,
+      skins.map((s) => s.skin),
+    );
+    return { details: { skins, abilities, ability_names }, lines, skins: main.skins };
+  }
+
+  details(id: number) {
+    let profile = this.profiles.get(id);
+    if (!profile) {
+      profile = this.profile(this.source.heroes.get(id)!).catch((error) => {
+        this.profiles.delete(id);
+        throw error;
+      });
+      this.profiles.set(id, profile);
+    }
+    return profile;
+  }
+
+  private async series(table: Table, ids: number[]) {
+    if (!ids.length) return [];
+    table.lines ??= this.read<(Text & RecordId)[]>(table.language, 'skinlines')
+      .then(unique)
+      .catch(() => new Map<number, Text>());
+    const lines = await table.lines;
+    return ids.flatMap((id) => lines.get(id)?.name || []);
+  }
+
+  async subject(entry: Entry, number?: number): Promise<Subject | undefined> {
+    const { name, title, localized } = entry;
+    if (number === undefined) return { kind: 'champion', name, title, localized };
+    // 事件明确指向主款时，缺失、冲突或只有炫彩均不能改挂到英雄或原皮。
+    const profile = await this.details(entry.number!).catch(() => undefined);
+    const skin = profile?.details.skins.find(
+      (s) => s.skin === number && profile.skins.get(number)?.parent === undefined,
+    );
+    if (!profile || !skin?.name) return;
+    const ids = profile.lines.get(number) ?? [];
+    const translations: NonNullable<Subject['localized']> = {};
+    for (const [lang, table] of this.translations) {
+      const hero = localized?.[lang];
+      const translated = skin.localized?.[lang];
+      if (translated && hero)
+        translations[lang] = {
+          name: translated.name,
+          hero: hero.name,
+          title: hero.title,
+          series: await this.series(table, ids),
+        };
+    }
+    return {
+      kind: 'specific_skin',
+      name: skin.name,
+      number,
+      hero: name,
+      title,
+      series: await this.series(this.source, ids),
+      localized: translations,
+    };
+  }
+}

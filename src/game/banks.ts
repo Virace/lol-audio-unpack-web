@@ -1,0 +1,220 @@
+import type { BankUnit, EntryWindow, MediaArchive, MediaRecord } from 'league-tools-web';
+import type { LocationHit, Owner, RawTrack, Skin } from '../../contract/v1';
+import type { Archives, Origin } from './archives';
+import type { Catalog, Target } from './catalog';
+import { eventBank } from './events';
+
+export const maxBytes = 256 * 1024 ** 2;
+export const mediaPath = (path: string) => /\.(wpk|bnk)$/i.test(path) && !eventBank.test(path);
+export const sorted = (values: Iterable<number>) => [...new Set(values)].sort((a, b) => a - b);
+export const skinIds = (ids?: number[]) => (ids?.length ? sorted(ids) : [0]);
+export const pathsOf = (units: BankUnit[]) => new Set(units.flatMap((u) => u.bankPath));
+
+export function kind(path: string): RawTrack['type'] {
+  if (/\/MUS_|_MUS_AUDIO/i.test(path)) return 'MUS';
+  if (/\/VO\/|_VO_AUDIO/i.test(path)) return 'VO';
+  if (/\/SFX\/|_SFX_AUDIO/i.test(path)) return 'SFX';
+  return 'other';
+}
+
+type Part = {
+  name: string;
+  archive: MediaArchive;
+  input: EntryWindow;
+  records: readonly MediaRecord[];
+  damaged: Set<number>;
+};
+export type Group = { skins: number[]; units: BankUnit[] };
+
+// 一个查询持有一组物理包。经典和普通模式可共用 WAD，但各自读取本名对应的 BIN。
+export class Banks {
+  private opened = new Map<string, Part>();
+  constructor(
+    readonly catalog: Catalog,
+    readonly files: Archives,
+    readonly check: () => void,
+  ) {}
+
+  async units(target: Target, skin: number) {
+    this.check();
+    const alias = target.alias.toLowerCase();
+    const path = target.map
+      ? 'data/maps/shipping/' + alias + '/' + alias + '.bin'
+      : 'data/characters/' + alias + '/skins/skin' + skin + '.bin';
+    const { wad, entry } = this.files.unique(path);
+    if (entry.size > maxBytes) throw new Error('BIN 超出读取范围。');
+    const bytes = await wad.readEntry(entry);
+    this.check();
+    const bin = this.catalog.tools.events.parseBin(bytes);
+    const units = bin.groups.flatMap((g) => g.bankUnits);
+    if (!bin.complete || !units.length) throw new Error('未读到完整音频声明 · ' + path);
+    return units;
+  }
+
+  private async group(target: Target, skin: number, category?: string): Promise<Group> {
+    let units = await this.units(target, skin);
+    if (category) units = units.filter((u) => u.category === category);
+    if (!units.length) throw new Error('未找到此音频类别 · ' + category);
+    return { skins: target.map ? [] : [skin], units };
+  }
+
+  async groups(target: Target, ids: number[], category?: string) {
+    const groups = new Map<string, Group>();
+    for (const skin of ids) {
+      const value = await this.group(target, skin, category);
+      const key = ids.length > 1 ? JSON.stringify(value.units) : '';
+      const group = groups.get(key);
+      if (group) group.skins.push(skin);
+      else groups.set(key, value);
+    }
+    return [...groups.values()];
+  }
+
+  async allClaims(target: Target, category?: string) {
+    const ids = target.map ? [0] : await this.catalog.skinNumbers(target);
+    const paths = new Map<string, Set<number>>();
+    for (const skin of ids) addClaims(paths, await this.group(target, skin, category));
+    return paths;
+  }
+
+  async open(hit: Origin) {
+    this.check();
+    const key = hit.name + '/' + hit.entry.pathHash;
+    const found = this.opened.get(key);
+    if (found) return found;
+    const input = await hit.wad.openEntry(hit.entry);
+    const { media } = this.catalog.tools;
+    const archive = await (/\.wpk$/i.test(hit.path) ? media.openWpk(input) : media.openBnk(input)).catch(
+      (error) => {
+        input.close();
+        throw error;
+      },
+    );
+    const part: Part = { name: hit.name, archive, input, records: archive.files, damaged: new Set() };
+    if ('hasData' in archive) {
+      if (!archive.hasData && archive.files.length) {
+        archive.close();
+        input.close();
+        throw new Error('媒体库缺少 DATA · ' + hit.path);
+      }
+      for (const issue of archive.recoveryIssues) part.damaged.add(issue.offset);
+    } else {
+      if (!archive.complete) {
+        archive.close();
+        input.close();
+        throw new Error('媒体目录不完整 · ' + hit.path);
+      }
+      part.records = archive.files.filter((r) => r.filename?.toLowerCase() === r.id + '.wem');
+    }
+    this.opened.set(key, part);
+    return part;
+  }
+
+  // 经典专页比对时可能用到所有普通款，完成后只保留选中位置的容器。
+  releaseExcept(keep: Set<MediaArchive>) {
+    for (const [key, part] of this.opened) {
+      if (keep.has(part.archive)) continue;
+      part.archive.close();
+      part.input.close();
+      this.opened.delete(key);
+    }
+  }
+
+  close() {
+    this.releaseExcept(new Set());
+    this.files.close();
+  }
+}
+
+export async function inspect<T>(
+  catalog: Catalog,
+  target: Target,
+  check: () => void,
+  read: (banks: Banks) => Promise<T>,
+) {
+  const banks = new Banks(catalog, await catalog.archives(target), check);
+  try {
+    check();
+    const result = await read(banks);
+    check();
+    return result;
+  } finally {
+    banks.close();
+  }
+}
+
+function addClaims(paths: Map<string, Set<number>>, { skins, units }: Group) {
+  for (const path of pathsOf(units)) {
+    const owners = paths.get(path) ?? new Set<number>();
+    for (const skin of skins) owners.add(skin);
+    paths.set(path, owners);
+  }
+}
+
+export function claims(groups: Group[]) {
+  const paths = new Map<string, Set<number>>();
+  for (const group of groups) addClaims(paths, group);
+  return paths;
+}
+
+export function depth(skin: Skin) {
+  return skin.skin === 0 ? 0 : skin.parent && skin.parent % 1000 ? 2 : 1;
+}
+
+export async function ownership(banks: Banks, target: Target, selected: number[]): Promise<Owner[]> {
+  const { skins } = await banks.catalog.details(target);
+  if (!target.id || !selected.every((n) => skins.some((s) => s.skin === n))) throw new Error('无法核实皮肤归属。');
+  const paths = new Set<string>();
+  const references = new Map<string, { level: number; id: number; category: string }[]>();
+  for (const skin of skins) {
+    const units = await banks.units(target, skin.skin);
+    for (const unit of units)
+      for (const path of unit.bankPath) {
+        const key = path.toLowerCase();
+        const rows = references.get(key) ?? [];
+        rows.push({ level: depth(skin), id: skin.id!, category: unit.category });
+        references.set(key, rows);
+        if (selected.includes(skin.skin)) paths.add(path);
+      }
+  }
+  const owners: Owner[] = [];
+  for (const path of [...paths].sort()) {
+    const rows = references.get(path.toLowerCase())!;
+    // 按原皮、主款、炫彩的顺序判归属，仍保留所有实际声明方。
+    rows.sort((a, b) => a.level - b.level || a.id - b.id || a.category.localeCompare(b.category));
+    for (const { name, entry } of banks.files.find(path)) {
+      owners.push({
+        wad: name,
+        path,
+        hash: entry.pathHash.toString(16).padStart(16, '0'),
+        owner: rows[0].id,
+        category: rows[0].category,
+        declared_by: sorted(rows.map((r) => r.id)),
+      });
+    }
+  }
+  return owners;
+}
+
+export async function locateMedia(
+  banks: Banks,
+  target: Target,
+  id: number,
+  category?: string,
+): Promise<LocationHit[]> {
+  if (!Number.isInteger(id) || id < 0 || id > 0xffffffff) throw new Error('媒体编号超出范围。');
+  const paths = await banks.allClaims(target, category);
+  const hits: LocationHit[] = [];
+  for (const [path, numbers] of paths) {
+    if (!mediaPath(path)) continue;
+    const candidates = banks.files.find(path);
+    if (!candidates.length) throw new Error('目标来源不完整 · ' + path);
+    for (const hit of candidates) {
+      const { records } = await banks.open(hit);
+      const found = records.filter((record) => record.id === id);
+      if (found.length > 1) throw new Error('同一来源内的媒体位置不唯一 · ' + id);
+      if (found.length) hits.push({ source: hit.name + '/' + path, skins: sorted(numbers) });
+    }
+  }
+  return hits;
+}
