@@ -1,0 +1,47 @@
+name: notify-workbench
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: verify 只核对认证，sync 选取公开版本并同步网站
+        type: choice
+        options: [verify, sync]
+        default: verify
+
+permissions: {}
+
+jobs:
+  # 在 main 读取部署环境，标签上的任务不接触 App 私钥。
+  published:
+    if: github.repository == 'Virace/lol-audio-unpack-web' && github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - run: gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/notify-workbench.yml/dispatches" -f ref=main -f 'inputs[mode]=sync'
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  notify:
+    if: github.repository == 'Virace/lol-audio-unpack-web' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: production
+    steps:
+      - name: 申请仅限工作台仓库的短期令牌
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.WORKBENCH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.WORKBENCH_APP_PRIVATE_KEY }}
+          owner: Virace
+          repositories: lol-audio-unpack-workbench
+          permission-actions: write
+      - name: 通知工作台
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          case "$MODE" in verify|sync) ;; *) exit 1 ;; esac
+          gh api --method POST repos/Virace/lol-audio-unpack-workbench/actions/workflows/deploy-site.yml/dispatches -f ref=main -f "inputs[mode]=$MODE"

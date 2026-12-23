@@ -8,6 +8,7 @@
 - [LAU 本体](../../Python/lol-audio-unpack/README.md)维护本机后端、业务资源、任务和媒体库。浏览器后端与本机后端并列，纯浏览器模式独立运行。使用 LAU 生成的完整版本化资源。分开记录工作台版本、API 版本、资源修订、后端及绑定版本。
 - 三个应用仓和四个绑定仓均由维护者自行维护，可按需跨仓修改和协调发版。上游各自在同仓维护 Python 和 Web 绑定。WAD、BIN、BNK、WPK、事件图和预加载判定归 [league-tools](../../Python/league-tools/web/README.md)，事件分类和对象候选归 [lol-event-semantics](../../Python/lol-event-semantics/core/README.md)，解码及 WAV 归 [pyvgmstream](../../Python/pyvgmstream/web/README.md)，RMAN 和清单区间读取归 [PyManifest](../../Python/PyManifest/docs/web.md)。先在责任仓解决共性问题，再由本仓更新已验证的正式包和锁文件。当前未启用清单源。提交、推送、发版及部署分别按明确授权执行。
 - 本仓负责目录授权、客户端资料、来源匹配、浏览器 I/O 和解压、试听会话、文件交付。只声明已接通的能力。工作台发版与 WASM 发版可联动更新站点，LAU 独立发版。网站装配和连接本机不属于本模块。
+- 按[发行说明](RELEASING.md)检查完整后端包和配套资源。App 凭据由本仓 `production` 环境提供，仅通知工作台。验证跨仓通知用 `verify`，不在本仓存放 Cloudflare 凭据。
 
 ## 行为与验证
 

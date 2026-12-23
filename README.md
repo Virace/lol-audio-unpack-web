@@ -31,7 +31,7 @@ aube run build
 
 使用 npm 的环境沿用 `npm ci`、`npm run check` 和 `npm run build`。两种方式共用同一份锁文件。
 
-`check` 运行 TypeScript 检查，`build` 也会先检查。将整个 `dist/` 作为一个单元交给宿主，保留 `backend.js`、`assets/` 和 `NOTICE.txt` 的相对位置。`assets/` 内含 Worker、动态模块与 WASM。本仓没有 HTML 入口。
+`check` 运行 TypeScript 检查，`build` 也会先检查。将整个 `dist/` 作为一个单元交给宿主，保留 `backend.js`、`assets/` 和 `NOTICE.txt` 的相对位置。`assets/` 内含 Worker、动态模块与 WASM。本仓没有 HTML 入口。发行时运行 `npm run package`，配套资源、发行附件和工作台通知见[交付说明](RELEASING.md)。在同一目录开发时沿用初次安装的包管理器，避免混用两种依赖布局。
 
 ## 接入工作台
 

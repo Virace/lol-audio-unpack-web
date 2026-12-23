@@ -1,0 +1,93 @@
+name: web-release
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+concurrency:
+  group: web-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: web-release
+          path: release/
+          if-no-files-found: error
+          compression-level: 0
+
+  draft:
+    needs: build
+    if: github.repository == 'Virace/lol-audio-unpack-web' && github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: web-release
+          path: release
+      - name: 创建或补全草稿，已存在的附件只允许逐字节一致
+        working-directory: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          prefix="lol-audio-unpack-web-${tag#v}"
+          manifest="$prefix-manifest.json"
+          zip="$prefix-backend.zip"
+          [[ "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
+          jq -e --arg version "${tag#v}" --arg sha "$GITHUB_SHA" --arg repo "$GH_REPO" \
+            --arg zip "$zip" --arg digest "$(sha256sum "$zip" | cut -d' ' -f1)" '
+            .backend == $version and .commit == $sha and .repository == $repo and
+            .bundle.name == $zip and .bundle.sha256 == $digest' "$manifest" >/dev/null
+          unzip -tq "$zip"
+          files=("$manifest" "$zip")
+          # 首次或修订变化时需要把 LAU 导出的原件补到草稿。后续复用最近的同摘要附件。
+          resource=lau-resources-v1.json
+          expected=$(jq -r .resources.sha256 "$manifest")
+          asset=$(gh api "repos/$GH_REPO/releases?per_page=100" | jq -r --arg digest "sha256:$expected" --arg file "$resource" '
+            first(.[] | select(.draft == false) | .assets[] | select(.name==$file and .digest==$digest) | .id) // empty')
+          if [[ -n "$asset" ]]; then
+            gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$asset" > "$resource"
+            echo "$expected  $resource" | sha256sum -c -
+            files+=("$resource")
+          else
+            echo "::warning::公开前请附上 $resource 并核对 SHA-256 $expected"
+          fi
+          if gh release view "$tag" --json assets,isDraft > "$RUNNER_TEMP/current.json"; then
+            jq -e '.isDraft' "$RUNNER_TEMP/current.json" >/dev/null
+            missing=()
+            for file in "${files[@]}"; do
+              if jq -e --arg file "$file" 'any(.assets[]; .name == $file)' "$RUNNER_TEMP/current.json" >/dev/null; then
+                gh release download "$tag" -p "$file" -D "$RUNNER_TEMP/existing"
+                cmp "$file" "$RUNNER_TEMP/existing/$file"
+              else
+                missing+=("$file")
+              fi
+            done
+            if (( ${#missing[@]} )); then gh release upload "$tag" "${missing[@]}"; fi
+          else
+            opts=(--draft --verify-tag --title "LAU Web $tag" --generate-notes)
+            if [[ "$tag" == *-* ]]; then opts+=(--prerelease); fi
+            gh release create "$tag" "${opts[@]}" "${files[@]}"
+          fi

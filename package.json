@@ -1,11 +1,12 @@
 {
   "name": "lol-audio-unpack-web",
-  "version": "0.0.1",
+  "version": "0.0.1-pre.1",
   "private": true,
   "type": "module",
   "scripts": {
     "check": "tsc --noEmit",
-    "build": "npm run check && vite build && node tools/notices.mjs"
+    "build": "npm run check && vite build && node tools/notices.mjs",
+    "package": "npm run build && node tools/package.mjs"
   },
   "dependencies": {
     "fflate": "0.8.4",
