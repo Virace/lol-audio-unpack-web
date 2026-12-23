@@ -4,6 +4,7 @@ import type {
   Directory,
   ErrorRecord,
   ExportFormat,
+  Filename,
   LocalSource,
   MediaQuery,
   Operations,
@@ -33,6 +34,8 @@ export interface CallContext {
 }
 
 export type Feature =
+  | 'browserPreferences'
+  | 'bookmarks'
   | 'profile'
   | 'setup'
   | 'library'
@@ -74,6 +77,8 @@ export interface Capabilities {
     formats: ExportFormat[];
     samples?: SampleFormat[];
     multiple?: boolean;
+    /** 支持整批预览、命名、独有筛选和 ZIP 下载。 */
+    zip?: boolean;
   };
   features?: Feature[];
 }
@@ -121,8 +126,16 @@ export type DirectDelivery = {
   sample_format?: SampleFormat;
   naming_language: Language;
   name_language?: Language | 'audio';
+  organized?: boolean;
+  group_type?: boolean;
+  group_event?: boolean;
+  unique_only?: boolean;
+  filename?: string;
+  zip?: boolean;
   submission: string;
 };
+export type DirectPreview = Omit<DirectDelivery, 'submission'>;
+export type DeliveryPreview = { files: Filename[]; archive?: string; skipped: number };
 export type DeliveryInput = DirectDelivery | { target: 'task'; task: StartQuery };
 export type DeliveryResult =
   | { status: 'download_started'; count: number }
@@ -162,6 +175,8 @@ export interface Backend<Binary = Uint8Array> {
   details(input: TrackScope, context: CallContext): Promise<Details>;
   media(input: MediaQuery, context: CallContext): Promise<Directory | { unchanged: true; stamp: string }>;
   openPreview(input: PreviewInput, context: CallContext): PreviewSession;
+  /** delivery.zip 启用时必需。预览不发起下载，也不占用提交编号。 */
+  previewDelivery?(input: DirectPreview, context: CallContext): Promise<DeliveryPreview>;
   deliver(input: DeliveryInput, context: CallContext): Promise<DeliveryResult | Authorization>;
   extensions?: Extensions<Binary>;
   close(): void;

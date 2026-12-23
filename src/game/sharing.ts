@@ -1,7 +1,7 @@
 import type { BankUnit } from 'league-tools-web';
-import type { FamilySide, RawTrack, Skin, SkinFamily, SkinLink, SkinSharing } from '../../contract/v1';
-import { Banks, depth, kind, maxBytes, mediaPath, pathsOf } from './banks';
-import type { Target } from './catalog';
+import type { FamilySide, RawTrack, Skin, SkinFamily, SkinLink, SkinSharing, TrackScope } from '../../contract/v1';
+import { Banks, claims, depth, inspect, kind, maxBytes, mediaPath, pathsOf, skinIds } from './banks';
+import type { Catalog, Target } from './catalog';
 
 type Declaration = { paths: Set<string>; banks: Set<string>; events: Set<string> };
 type Audio = { source: string; id: number; bytes: number; read: () => Promise<Uint8Array> };
@@ -247,6 +247,18 @@ export async function family(banks: Banks, target: Target): Promise<SkinFamily> 
   return { ordinary: ordinary.data, classic: classic.data, links };
 }
 
+async function classicDifference(index: AudioIndex, prime: Target, selected: number[], current: Set<Audio>) {
+  const { banks } = index;
+  const skins = (await banks.catalog.details(prime)).skins.map((s) => s.skin);
+  const reference = new Set<Audio>();
+  for (const n of new Set([0, ...selected, ...skins])) {
+    if (!skins.includes(n)) continue;
+    for (const item of await index.positions(pathsOf(await banks.units(prime, n)))) reference.add(item);
+    if ([...current].every((item) => reference.has(item))) break;
+  }
+  return new Set(await index.difference(current, reference));
+}
+
 export async function markOrdinary(
   banks: Banks,
   prime: Target,
@@ -256,18 +268,130 @@ export async function markOrdinary(
 ) {
   const index = new AudioIndex(banks);
   const current = await index.positions(paths);
-  const skins = (await banks.catalog.details(prime)).skins.map((s) => s.skin);
-  const reference = new Set<Audio>();
-  for (const n of new Set([0, ...selected, ...skins])) {
-    if (!skins.includes(n)) continue;
-    for (const item of await index.positions(pathsOf(await banks.units(prime, n)))) reference.add(item);
-    if ([...current].every((item) => reference.has(item))) break;
-  }
-  const extra = new Set(await index.difference(current, reference));
+  const extra = await classicDifference(index, prime, selected, current);
   const common = new Set(
     [...current].filter((item) => !extra.has(item)).map((item) => item.id + '/' + item.source),
   );
   for (const track of tracks) if (common.has(track.id + '/' + track.source)) track.ordinary = true;
+}
+
+// 同一位置可由多款共同声明。只要在其中一款相对自身祖先独有，就要保留。
+async function ordinaryDifference(index: AudioIndex, target: Target, selected: Map<number, Set<Audio>>) {
+  const { banks } = index;
+  const { skins } = await banks.catalog.details(target);
+  const parents = new Map<number, Set<Audio>>();
+  const keep = new Set<Audio>(selected.get(0));
+  for (const [number, items] of selected) {
+    if (!number) continue;
+    const inherited = new Set<Audio>();
+    const visited = new Set<number>();
+    try {
+      let skin = skins.find((s) => s.skin === number);
+      while (skin?.parent != null) {
+        const parent = skin.parent % 1000;
+        if (visited.has(parent)) throw new Error('无法核实皮肤继承关系。');
+        visited.add(parent);
+        if (!parents.has(parent))
+          parents.set(parent, await index.positions(pathsOf(await banks.units(target, parent))));
+        for (const item of parents.get(parent)!) inherited.add(item);
+        skin = skins.find((s) => s.skin === parent);
+      }
+      if (skin?.skin !== 0) throw new Error('无法核实皮肤主款。');
+      for (const item of await index.difference(items, inherited)) keep.add(item);
+    } catch {
+      banks.check();
+      for (const item of items) keep.add(item);
+    }
+  }
+  return keep;
+}
+
+async function exclusiveLobby(client: Catalog, target: Target, tracks: RawTrack[], check: () => void) {
+  const keep = new Set(tracks);
+  if (!target.prime) return keep;
+  const current = await client.lobby(target, []);
+  check();
+  const ordinary = await client.lobby(target.prime, []);
+  for (const track of tracks) {
+    const a = current.find(({ track: t }) => t.source === track.source && t.id === track.id);
+    const b = ordinary.find(({ track: t }) => t.lobby === track.lobby);
+    if (!a || !b || a.track.bytes !== track.bytes || b.track.bytes !== track.bytes || track.issue) continue;
+    check();
+    await b.verify();
+    if (a.track.source === b.track.source) {
+      keep.delete(track);
+      continue;
+    }
+    if (track.bytes > maxBytes) continue;
+    await a.verify();
+    check();
+    const bytes = await a.read();
+    check();
+    const reference = await b.read();
+    if (
+      bytes.length === track.bytes &&
+      reference.length === track.bytes &&
+      new TextDecoder().decode(reference.subarray(0, 4)) === 'OggS' &&
+      bytes.every((value, i) => value === reference[i])
+    )
+      keep.delete(track);
+  }
+  return keep;
+}
+
+export async function exclusive(client: Catalog, scope: TrackScope, tracks: RawTrack[], check: () => void) {
+  check();
+  const target = client.target(scope);
+  const ids = skinIds(scope.skin_ids);
+  if (!tracks.length || target.map || (!target.prime && ids.length === 1 && !ids[0])) return new Set(tracks);
+  try {
+    if (scope.lobby) return await exclusiveLobby(client, target, tracks, check);
+    return await inspect(client, target, check, async (banks) => {
+      const index = new AudioIndex(banks);
+      const paths = claims(await banks.groups(target, ids));
+      const wanted = new Set(tracks.map((track) => track.source));
+      const locations = new Map<string, { item: Audio; owners: Set<number> }>();
+      for (const [path, owners] of paths) {
+        if (!mediaPath(path)) continue;
+        try {
+          const source = banks.files.unique(path).name + '/' + path;
+          if (!wanted.has(source)) continue;
+          for (const item of await index.bank(path)) locations.set(item.id + '/' + source, { item, owners });
+        } catch {
+          // 未核实的容器不能作为剔除依据，其他容器仍然可以逐项比对。
+          banks.check();
+        }
+      }
+      const matched = new Map<RawTrack, Audio>();
+      const selected = new Map<number, Set<Audio>>();
+      for (const track of tracks) {
+        const location = locations.get(track.id + '/' + track.source);
+        if (!location || location.item.bytes !== track.bytes || track.issue) continue;
+        const { item, owners } = location;
+        matched.set(track, item);
+        if (target.prime) continue;
+        for (const number of owners) {
+          const group = selected.get(number) ?? new Set<Audio>();
+          group.add(item);
+          selected.set(number, group);
+        }
+      }
+      if (!matched.size) return new Set(tracks);
+      try {
+        const keep = target.prime
+          ? await classicDifference(index, target.prime, ids, new Set(matched.values()))
+          : await ordinaryDifference(index, target, selected);
+        return new Set(tracks.filter((track) => !matched.has(track) || keep.has(matched.get(track)!)));
+      } catch {
+        // 参照款式不完整时保留原选择，来源身份和权限仍由外层校验。
+        banks.check();
+        return new Set(tracks);
+      }
+    });
+  } finally {
+    check();
+    client.validate(scope);
+  }
 }
 
 export async function groupAudio(

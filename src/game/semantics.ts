@@ -6,6 +6,12 @@ import type { Catalog, Target } from './catalog';
 type Core = Awaited<ReturnType<typeof createCore>>;
 let loading: Promise<Core> | undefined;
 
+// V4 文件名只用原始分类。名单核实后升级的对话标签仅用于检索，不改变默认文件名。
+const confirmedDialogue = new WeakSet<RawEvent>();
+export function namingTag(row: RawEvent) {
+  return confirmedDialogue.has(row) ? 'other' : row.tag;
+}
+
 async function loadCore() {
   const response = await fetch(coreUrl);
   if (!response.ok) throw new Error('无法加载事件语义内核。');
@@ -88,6 +94,7 @@ export async function annotate(rows: RawEvent[], target: Target, catalog: Catalo
       for (const row of pending.get(token)!) {
         if (row.tag === 'other') {
           if (!subjects.some((s) => s.kind === 'champion')) continue;
+          confirmedDialogue.add(row);
           row.tag = 'dialogue';
           row.group = core.groupId(row.tag, !target.map);
         }

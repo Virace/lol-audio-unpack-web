@@ -8,6 +8,7 @@
     "build": "npm run check && vite build && node tools/notices.mjs"
   },
   "dependencies": {
+    "fflate": "0.8.4",
     "league-tools-web": "3.0.0",
     "lol-audio-event-semantics-web": "0.1.0",
     "vgmstream-lite": "0.1.1",

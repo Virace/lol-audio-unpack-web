@@ -3,6 +3,7 @@ import type {
   Backend,
   CallContext,
   ChooseInput,
+  DirectPreview,
   Position,
   Probe,
   RawTrack,
@@ -19,6 +20,8 @@ import { portrait, cover } from './game/art';
 import { items, itemIcon } from './game/items';
 import { Files } from './game/files';
 import { Listing } from './game/listing';
+import { Selection, scopeKey } from './game/selection';
+import { download, invalid, InvalidDownload, prepare, samples, type Options } from './delivery/download';
 import { preview } from './audio/preview';
 
 type Picker = (options: { mode: 'read' }) => Promise<FileSystemDirectoryHandle>;
@@ -38,10 +41,6 @@ function isDirectory(value: unknown): value is FileSystemDirectoryHandle {
   );
 }
 
-function scopeKey(scope: TrackScope) {
-  return JSON.stringify([scope.champion, scope.map, skinIds(scope.skin_ids), !!scope.lobby, scope.category]);
-}
-
 type Slot = { key: string; listing?: Listing };
 const slotId = (target: Target, lobby?: boolean) => (lobby ? 'lobby/' : 'media/') + target.alias;
 const subjectId = (target: Target) => target.prime?.alias ?? target.alias;
@@ -51,13 +50,14 @@ export function createBackend(resources: Resources): Backend {
   if (resources.format !== 1 || !resources.revision) throw new Error('需要工作台格式 1 的完整业务资料。');
   const bundle = structuredClone(resources);
   const submitted = new Set<string>();
+  const session = new Selection();
   const parameters = new WeakMap<RawTrack, AudioInfo>();
   let choice: { ref: string; files: Files } | undefined;
   let catalog: Catalog | undefined;
   let closed = false;
   let generation = 0;
   let current: PreviewSession | undefined;
-  // 普通、经典和两组大厅可以并行打开。每个范围独立校验，离开英雄时一起失效。
+  // 普通、经典和两组大厅可以并行打开。离开英雄时释放已打开的容器，保留会话选择。
   const active = new Map<string, Slot>();
   let subject: string | undefined;
 
@@ -74,6 +74,8 @@ export function createBackend(resources: Resources): Backend {
   function reset() {
     generation++;
     clearListings();
+    session.clear();
+    submitted.clear();
     catalog?.close();
     catalog = undefined;
   }
@@ -157,6 +159,26 @@ export function createBackend(resources: Resources): Backend {
     };
   }
 
+  function job(ctx: CallContext) {
+    const client = source(ctx);
+    return {
+      client,
+      bundle,
+      session,
+      active: (item: Position) => active.get(slotId(client.target(item.scope), item.scope.lobby))?.listing,
+      check() {
+        if (source(ctx) !== client) throw new DOMException('来源已变化。', 'AbortError');
+      },
+    };
+  }
+
+  async function previewDelivery(input: Options, ctx: CallContext) {
+    const options = structuredClone(input);
+    const error = invalid(options);
+    if (error) throw Object.assign(new Error(error.error ?? '导出选项无效。'), error);
+    return prepare(job(ctx), options);
+  }
+
   return {
     async describe(ctx) {
       check(ctx);
@@ -167,8 +189,11 @@ export function createBackend(resources: Resources): Backend {
         capabilities: {
           sources: ['game'],
           targets: ['champion', 'map', 'item'],
-          selection: 'listing',
+          selection: 'session',
           features: [
+            'browserPreferences',
+            'bookmarks',
+            'exportPreview',
             'lobby',
             'relations',
             'gameNames',
@@ -183,8 +208,14 @@ export function createBackend(resources: Resources): Backend {
             'skinArt',
             'items',
           ],
-          preview: { seek: true, waveform: true, rate: true },
-          delivery: { targets: ['download'], formats: ['wem', 'wav'], samples: ['pcm16'] },
+          preview: { seek: true, waveform: true, rate: true, region: true },
+          delivery: {
+            targets: ['download'],
+            formats: ['wem', 'wav', 'both'],
+            samples: [...samples],
+            multiple: true,
+            zip: true,
+          },
         },
       };
     },
@@ -271,6 +302,7 @@ export function createBackend(resources: Resources): Backend {
           checkListing();
         }
         slot.listing = listing;
+        session.issue(scope, listing);
         return structuredClone(listing.directory);
       } catch (error) {
         listing.close();
@@ -278,6 +310,25 @@ export function createBackend(resources: Resources): Backend {
       }
     },
     extensions: {
+      async exportPreview(input, ctx) {
+        if (input.kind === 'batch') throw new Error('该来源不支持批量任务。');
+        const { item, format, name_language, organized, group_type, group_event, prefix_lobby } = input;
+        const plan = await previewDelivery(
+          {
+            target: 'download',
+            items: [item],
+            format,
+            name_language,
+            naming_language: ctx.language,
+            organized,
+            group_type,
+            group_event,
+            prefix_lobby,
+          },
+          ctx,
+        );
+        return plan.files;
+      },
       async skinSharing(scope, ctx) {
         const { client, verify } = request(scope, ctx);
         const target = client.target(scope);
@@ -318,6 +369,8 @@ export function createBackend(resources: Resources): Backend {
           checkBoth();
           a.slot.listing = left;
           b.slot.listing = right;
+          session.issue(first, left);
+          session.issue(second, right);
           return structuredClone([
             { ...left.directory, events },
             { ...right.directory, events: other },
@@ -411,48 +464,59 @@ export function createBackend(resources: Resources): Backend {
     },
     openPreview({ item, save }, ctx) {
       if (save) throw new Error('浏览器模式不支持自动入库。');
-      const clip = locate(item, ctx);
-      if (clip.track.fragment) throw new Error('这是预加载片段，请选择完整来源。');
+      const task = job(ctx);
+      const position = structuredClone(item);
+      session.validate(task.client, position);
+      const here = task.active(position);
+      const local = here?.directory.stamp === position.stamp ? locate(position, ctx) : undefined;
+      const fragment = '这是预加载片段，请选择完整来源。';
+      if (local?.track.fragment) throw new Error(fragment);
+      const read =
+        local?.read ??
+        (() =>
+          session.use(task.client, position, task.check, async (listing) => {
+            const clip = listing.locate({ ...position, stamp: listing.directory.stamp });
+            if (clip.track.fragment) throw new Error(fragment);
+            await clip.verifySource();
+            task.check();
+            const data = await clip.read();
+            task.check();
+            return data;
+          }));
       current?.release();
-      current = preview(clip.filename, clip.read, ctx.signal, () => {
+      current = preview(position.id + (position.scope.lobby ? '.ogg' : '.wem'), read, ctx.signal, () => {
         current = undefined;
       });
       return current;
     },
+    previewDelivery,
     async deliver(input, ctx) {
       check(ctx);
-      if (
-        input.target !== 'download' ||
-        input.items.length !== 1 ||
-        !(input.format === 'wem' || (input.format === 'wav' && input.sample_format === 'pcm16'))
-      )
-        return { status: 'unsupported' };
+      if (input.target !== 'download') return { status: 'unsupported' };
       if (!input.submission || submitted.has(input.submission)) return { status: 'expired' };
-      if (input.name_language !== undefined && !['zh', 'en', 'audio'].includes(input.name_language))
-        return { status: 'invalid', error_code: 'export_name_language_invalid' };
-      const clip = locate(input.items[0], ctx);
-      const wav = input.format === 'wav';
-      if (wav && clip.track.fragment) return { status: 'invalid', error: '预加载片段只能下载原件。' };
+      const options: DirectPreview = structuredClone(input);
+      options.naming_language ??= ctx.language;
+      const error = invalid(options);
+      if (error) return error;
+      const task = job(ctx);
       submitted.add(input.submission);
-      const bytes = await clip.read();
-      const file = wav ? await (await import('./audio/decode')).wav(bytes, clip.filename) : new Blob([bytes]);
-      await clip.verifySource();
-      clip.verify();
-      const link = document.createElement('a');
-      link.download = wav ? clip.track.id + '.wav' : clip.filename;
-      const url = (link.href = URL.createObjectURL(file));
+      let plan;
       try {
-        link.click();
-      } finally {
-        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        plan = await prepare(task, options, true);
+      } catch (error) {
+        task.check();
+        if (error instanceof InvalidDownload) return { status: 'invalid', error: error.message };
+        throw error;
       }
+      task.check();
+      if (!plan.content) return { status: 'invalid', error: '当前选择没有可导出的文件。' };
+      download(plan);
       return { status: 'download_started', count: 1 };
     },
     close() {
       closed = true;
       reset();
       choice = undefined;
-      submitted.clear();
     },
   };
 }

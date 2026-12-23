@@ -3,6 +3,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 const vgm = 'node_modules/vgmstream-lite/';
 const files = [
   'licenses/LAU-AGPL-3.0.txt',
+  'node_modules/fflate/LICENSE',
   'node_modules/league-tools-web/dist/LICENSE',
   'node_modules/league-tools-web/dist/THIRD_PARTY_NOTICES.txt',
   'node_modules/lol-audio-event-semantics-web/LICENSE',

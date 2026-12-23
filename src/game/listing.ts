@@ -29,6 +29,7 @@ export class Listing {
   private graphs: EventGraph[] = [];
   private link?: () => RawEvent[];
   private pending?: Promise<RawEvent[]>;
+  private byPosition?: Map<string, RawEvent[]>;
   readonly directory: Directory = { stamp: crypto.randomUUID(), tracks: [], warnings: [] };
 
   private add(clip: Clip) {
@@ -111,6 +112,7 @@ export class Listing {
         for (const record of records) {
           const { id, length } = record;
           const track: RawTrack = { id, source, bytes: length, type: kind(path) };
+          track.position = JSON.stringify([catalog.source.source_stamp, source, id, record.offset, length]);
           if (ids.length > 1) track.skins = sorted(numbers);
           if (basePaths.has(path.toLowerCase())) track.base = true;
           if (damaged.has(record.offset)) track.issue = '该媒体位置恢复不完整。';
@@ -231,16 +233,29 @@ export class Listing {
     this.graphs = [];
   }
 
+  events(item: Position): RawEvent[] {
+    if (!this.directory.events) return [];
+    if (!this.byPosition) {
+      this.byPosition = new Map();
+      for (const row of this.directory.events) {
+        for (const [id, source] of row.targets) {
+          const k = key(id, source);
+          const entries = this.byPosition.get(k) ?? [];
+          entries.push(row);
+          this.byPosition.set(k, entries);
+        }
+      }
+    }
+    return this.byPosition.get(key(item.id, item.source)) ?? [];
+  }
+
   locate(item: Position) {
     const clip = this.clips.get(key(item.id, item.source));
     if (
       !clip ||
       clip.track.issue ||
       item.stamp !== this.directory.stamp ||
-      (item.preferred &&
-        !this.directory.events?.some(
-          (e) => e.name === item.preferred && e.targets.some(([id, src]) => id === item.id && src === item.source),
-        ))
+      (item.preferred && !this.events(item).some((e) => e.name === item.preferred))
     )
       throw new Error('媒体位置已失效，请重新选择。');
     const { track } = clip;
@@ -264,6 +279,7 @@ export class Listing {
     this.releaseGraph();
     this.banks?.close();
     this.banks = undefined;
+    this.byPosition = undefined;
     this.clips.clear();
   }
 }
