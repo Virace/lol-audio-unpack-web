@@ -1,6 +1,6 @@
 # LAU Web · 工作台 WASM 后端
 
-本仓提供浏览器内运行的 `createBackend(resources)`。用户在统一工作台选择本地英雄联盟客户端，按英雄、皮肤、地图或装备查声音，试听并下载所选原件或 PCM16 WAV。目录只读，游戏文件留在浏览器，运行时无需安装 LAU 或启动本机服务。
+本仓提供浏览器内运行的 `createBackend(resources)`。用户在统一工作台选择本地英雄联盟客户端，按英雄、皮肤、地图或装备查声音，试听并下载所选原件、WAV 或多文件 ZIP。目录只读，游戏文件留在浏览器，运行时无需安装 LAU 或启动本机服务。
 
 ## 一套工作台，两个后端
 
@@ -35,7 +35,7 @@ aube run build
 
 ## 接入工作台
 
-已对接工作台 v1.0.0、API 1.0、资源格式 1。[契约类型快照](contract/v1/index.ts)来自该版 `-contract.zip`，只参与类型检查。升级时按工作台发行清单核对接入包和文件摘要，同步 `contract/v1/` 下的 `index.ts`、`operations.ts`、`playback.ts` 和三份 `wire-*.ts`。使用 [LAU 资源生成器](../../Python/lol-audio-unpack/lol_audio_unpack/web/resources.py) 的完整输出，保留原修订。需要生成时在 **LAU 主仓** 运行，输出文件须尚不存在。
+沿用 API 1.0 和资源格式 1。多文件预览、站点偏好和位置收藏要求包含 `ade20cc` 的[工作台源码](../lol-audio-unpack-workbench/README.md)或对应的新发行包。已发布的 v1.0.0 不含这些入口。本仓的[六份类型快照](contract/v1/index.ts)与更新后的本地 `-contract.zip` 逐文件核对，仅参与类型检查。升级时按工作台发行清单核对接入包和文件摘要，同步 `contract/v1/` 下的 `index.ts`、`operations.ts`、`playback.ts` 和三份 `wire-*.ts`。使用 [LAU 资源生成器](../../Python/lol-audio-unpack/lol_audio_unpack/web/resources.py) 的完整输出，保留原修订。需要生成时在 **LAU 主仓** 运行，输出文件须尚不存在。
 
 ~~~powershell
 uv run --locked python -B -m lol_audio_unpack.web.resources --output lau-resources-v1.json
@@ -71,6 +71,9 @@ await workbench.ready;
 - [媒体目录](src/game/listing.ts)按声明范围绑定位置。调用 `media` 时传 `with_events: true` 可同时取得事件。默认先返回媒体，随后用同一范围调用 `extensions.relations`，只合并 `stamp` 相同的结果。[事件分类与关联对象](docs/event-semantics.md)保留原始声明、控制动作和播放目标。TFT 沿用原 Web 标签，未加载详细语义增强。
 - 多皮肤用 `skin_ids` 传序号。两种模式一起看时，先用 `extensions.skinFamily` 取得关联，再用 `extensions.familyMedia` 传两侧各自的序号数组。返回顺序为普通、经典，均带事件。共用分组 `audio_group` 只在这次联合查询内有效。试听和下载仍传所选一侧的范围、`stamp`、媒体 ID 和完整来源。
 - `extensions.parameters` 按当前目录凭据探测 1 至 16 个位置，逐项返回时长、声道、采样率和解码器默认输出格式或错误。按需读取可见行的完整原件，不生成 WAV 或自动入库。资料语言和探测结果不改变下载文件名。
-- [试听](src/audio/preview.ts)支持波形、跳播和调速，需要浏览器支持 WebAssembly 异常处理。单条下载无需先试听。`wem` 按实际容器保存 WEM 或 Ogg，`wav` 使用 PCM16 并忽略循环。片段只允许下载原件。单次读取和解压上限为 256 MiB，WAV 的 PCM 上限为 512 MiB。`download_started` 仅表示浏览器接到下载请求。
-- 当前要求浏览器支持目录句柄。旧实验中的文件列表兼容入口、多选 ZIP、写入目录和单文件网页均未接入。媒体库、收藏和批量任务由本机 LAU 提供。
+- [试听](src/audio/preview.ts)支持波形、跳播、调速和 A/B 区间循环。可在“设置 → 播放器”开启区间控件。浏览器需支持 WebAssembly 异常处理。保存无需先试听，播放进度、音量和区间不裁剪或改变文件。
+- 切换对象后仍能从“仅看已选”复核同一会话的选择。[位置凭据](src/game/selection.ts)绑定当前来源、配音和查询范围。重新打开目录、换配音或关闭后失效。勾选不写入站点存储。
+- [直接下载](src/delivery/download.ts)支持 `wem`（按原容器保留 WEM 或大厅 Ogg）、`wav` 和 `both`。WAV 忽略循环，可选 PCM16、PCM24、PCM32、Float32 和自动。片段只允许下载原件。单次读取和解压上限为 256 MiB，单件 WAV 的 PCM 上限为 512 MiB。
+- 单条可用台词命名，游戏专名和动作标签可分别选语言。分目录时可按类型或事件分组。多文件或含目录时自动打包，单文件也可选 ZIP。`previewDelivery` 和 `deliver` 共用[路径规则](src/delivery/names.ts)和独有筛选。已核实的共用位置才会被排除。ZIP 使用 `fflate@0.8.4` 逐项存储，浏览器仍需容纳整个包。`download_started` 只表示发起一次下载，实际保存位置和结果请在浏览器中确认。
+- 当前要求浏览器支持目录句柄。工作台在本站保存语言、布局、播放及导出偏好。心形按钮只收藏位置线索，重新授权后需按版本、配音、对象和来源匹配。清除站点数据会移除这些记录。直接写目录、自动入库、外部清单和批量任务尚未接入。
 - 可用国服 `16.24.8476386` 亚索原皮检索“大招”，核对施放语音的三个位置和 `1578307795` 的 16,074 字节原件。地图 11 的 `1033476362` 有两个 WPK 正文和两个 BNK 片段。升级语义包时按[真实事件对照](docs/event-semantics.md#升级时如何验证)核对，历史实验见[接手入口](AGENTS.md)。
