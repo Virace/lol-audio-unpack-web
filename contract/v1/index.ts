@@ -35,6 +35,7 @@ export interface CallContext {
 
 export type Feature =
   | 'browserPreferences'
+  /** @deprecated 早期浏览器提供方可能仍声明此项，工作台忽略该值。 */
   | 'bookmarks'
   | 'profile'
   | 'setup'
@@ -68,6 +69,8 @@ export type Feature =
   | 'retry';
 
 export interface Capabilities {
+  /** 可选的 GAME 清单能力。版本列表随握手提供，允许仅支持手输和文件。 */
+  riotCdn?: { manifests: ManifestEntry[] };
   sources: ('game' | 'library')[];
   targets: ('champion' | 'map' | 'item')[];
   selection: 'listing' | 'session';
@@ -116,7 +119,12 @@ export type Authorization =
   | ({
       status: 'cancelled' | 'denied' | 'revoked' | 'unsupported' | 'invalid' | 'unavailable' | 'expired';
     } & ErrorRecord);
-export type OpenInput = { source_ref: string; locale?: string };
+export type ManifestEntry = { manifest_id: string; version: string };
+export type ManifestInput = ({ manifest_id: string } | { file: Uint8Array<ArrayBuffer> }) & {
+  bundle_url?: string;
+};
+export type ManifestChoice = ManifestEntry & { source_ref: string; locales: string[]; locale?: string };
+export type OpenInput = { source_ref: string; locale?: string; kind?: 'cdn' };
 export type Opened = Omit<LocalSource, 'scope'> & { source_ref: string };
 export type Position = SelectionItem & { stamp: string };
 export type DirectDelivery = {
@@ -165,6 +173,8 @@ export type Extensions<Binary = Uint8Array> = {
 export interface Backend<Binary = Uint8Array> {
   describe(context: CallContext): Promise<Description>;
   resources(input: { revision: string }, context: CallContext): Promise<Resources>;
+  /** 仅在 riotCdn 声明时调用。检测保留原来源，open 成功后才切换。 */
+  inspectManifest?(input: ManifestInput, context: CallContext): Promise<ManifestChoice>;
   /** 没有本机 setup 时必需。直接在点击或释放拖放的事件中调用。 */
   chooseSource?(input: ChooseInput, context: CallContext): Promise<SourceChoice | Authorization>;
   continueAction?(

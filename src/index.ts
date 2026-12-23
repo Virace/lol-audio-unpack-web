@@ -12,13 +12,15 @@ import type {
   PreviewSession,
 } from '../contract/v1';
 import { version } from '../package.json';
-import { createTools } from './game/archives';
+import { createTools, guard } from './game/archives';
 import { Catalog, type Target } from './game/catalog';
 import { inspect, locateMedia, ownership, skinIds } from './game/banks';
 import { family, skinSharing } from './game/sharing';
 import { portrait, cover } from './game/art';
 import { items, itemIcon } from './game/items';
 import { Files } from './game/files';
+import { Manifests, candidates } from './cdn/sessions';
+import { failure } from './cdn/transport';
 import { Listing } from './game/listing';
 import { Selection, scopeKey } from './game/selection';
 import { download, invalid, InvalidDownload, prepare, samples, type Options } from './delivery/download';
@@ -41,7 +43,11 @@ function isDirectory(value: unknown): value is FileSystemDirectoryHandle {
   );
 }
 
-type Slot = { key: string; listing?: Listing };
+type Slot = { key: string; controller: AbortController; listing?: Listing };
+function discard(slot: Slot) {
+  slot.controller.abort();
+  slot.listing?.close();
+}
 const slotId = (target: Target, lobby?: boolean) => (lobby ? 'lobby/' : 'media/') + target.alias;
 const subjectId = (target: Target) => target.prime?.alias ?? target.alias;
 
@@ -53,7 +59,9 @@ export function createBackend(resources: Resources): Backend {
   const session = new Selection();
   const parameters = new WeakMap<RawTrack, AudioInfo>();
   let choice: { ref: string; files: Files } | undefined;
+  let picked: typeof choice;
   let catalog: Catalog | undefined;
+  const manifests = new Manifests(() => catalog?.source.source_ref);
   let closed = false;
   let generation = 0;
   let current: PreviewSession | undefined;
@@ -67,7 +75,7 @@ export function createBackend(resources: Resources): Backend {
   }
   function clearListings() {
     current?.release();
-    for (const slot of active.values()) slot.listing?.close();
+    for (const slot of active.values()) discard(slot);
     active.clear();
     subject = undefined;
   }
@@ -90,7 +98,7 @@ export function createBackend(resources: Resources): Backend {
     const verify = () => {
       if (source(ctx) !== client) throw new DOMException('来源已变化。', 'AbortError');
     };
-    return { client, verify };
+    return { client, verify: guard(client.signal(ctx.signal), verify) };
   }
   function variant(client: Catalog, scope: TrackScope & { classic: string }) {
     const ordinary = client.target(scope);
@@ -111,24 +119,25 @@ export function createBackend(resources: Resources): Backend {
     for (const [id, slot] of active)
       if (!lobbies.has(id)) {
         current?.release();
-        slot.listing?.close();
+        discard(slot);
         active.delete(id);
       }
   }
   function reserve(target: Target, scope: TrackScope, ctx: CallContext) {
     const id = slotId(target, scope.lobby);
-    const slot: Slot = { key: scopeKey(scope) };
+    const slot: Slot = { key: scopeKey(scope), controller: new AbortController() };
     const previous = active.get(id);
     if (previous) {
       current?.release();
-      previous.listing?.close();
+      discard(previous);
     }
     active.set(id, slot);
     const verify = () => {
       check(ctx);
       if (active.get(id) !== slot) throw new DOMException('当前查询已切换。', 'AbortError');
     };
-    return { slot, verify };
+    const signal = source(ctx).signal(ctx.signal, slot.controller.signal);
+    return { slot, verify: guard(signal, verify) };
   }
   function activeListing(scope: TrackScope, ctx: CallContext) {
     const client = source(ctx);
@@ -143,16 +152,16 @@ export function createBackend(resources: Resources): Backend {
     return { client, target, listing: slot.listing, verify };
   }
   function locate(item: Position, ctx: CallContext) {
-    const { listing, verify } = activeListing(item.scope, ctx);
+    const { client, listing, verify } = activeListing(item.scope, ctx);
     const clip = listing.locate(item);
     return {
       ...clip,
       verify,
-      async read() {
+      async read(signal?: AbortSignal) {
         verify();
         await clip.verifySource();
         verify();
-        const bytes = await clip.read();
+        const bytes = await clip.read(client.signal(ctx.signal, ...(signal ? [signal] : [])));
         verify();
         return bytes;
       },
@@ -166,9 +175,9 @@ export function createBackend(resources: Resources): Backend {
       bundle,
       session,
       active: (item: Position) => active.get(slotId(client.target(item.scope), item.scope.lobby))?.listing,
-      check() {
+      check: guard(client.signal(ctx.signal), () => {
         if (source(ctx) !== client) throw new DOMException('来源已变化。', 'AbortError');
-      },
+      }),
     };
   }
 
@@ -183,10 +192,11 @@ export function createBackend(resources: Resources): Backend {
     async describe(ctx) {
       check(ctx);
       return {
-        api: { major: 1, minor: 0 },
+        api: { major: 1, minor: 1 },
         backend: { name: 'LAU WASM', version },
         resources: { format: bundle.format, revision: bundle.revision },
         capabilities: {
+          riotCdn: { manifests: structuredClone(candidates) },
           sources: ['game'],
           targets: ['champion', 'map', 'item'],
           selection: 'session',
@@ -224,6 +234,10 @@ export function createBackend(resources: Resources): Backend {
       if (revision !== bundle.revision) throw new Error('业务资料版本已变化，请重新加载。');
       return structuredClone(bundle);
     },
+    async inspectManifest(input, ctx) {
+      check(ctx);
+      return manifests.inspect(input, ctx);
+    },
     async chooseSource(input, ctx) {
       check(ctx);
       const before = ++generation;
@@ -244,25 +258,42 @@ export function createBackend(resources: Resources): Backend {
       check(ctx);
       if (before !== generation) return { status: 'expired' };
       const locales = files.locales();
-      reset();
-      choice = { files, ref: crypto.randomUUID() };
-      return { status: 'chosen', source_ref: choice.ref, locales };
+      picked = { files, ref: crypto.randomUUID() };
+      return { status: 'chosen', source_ref: picked.ref, locales };
     },
     async open(input, ctx) {
       check(ctx);
-      if (!choice || choice.ref !== input.source_ref) throw new Error('请选择游戏目录。');
-      reset();
-      const { files, ref } = choice;
-      const before = generation;
-      const next = new Catalog(await createTools(), files);
+      const before = ++generation;
+      if (
+        !input ||
+        typeof input.source_ref !== 'string' ||
+        !input.source_ref ||
+        Object.keys(input).some((key) => !['kind', 'source_ref', 'locale'].includes(key)) ||
+        (input.kind !== undefined && input.kind !== 'cdn')
+      )
+        throw failure('invalid', ctx.language);
+      const { source_ref: ref, locale } = input;
+      const cdn = input.kind === 'cdn';
+      const directory = picked?.ref === ref ? picked : choice?.ref === ref ? choice : undefined;
+      if (cdn && directory) throw failure('invalid', ctx.language);
+      const remote = cdn ? manifests.get(ref, ctx.language) : undefined;
+      if (remote && (!locale || !remote.choice.locales.includes(locale))) throw failure('invalid', ctx.language);
+      const files = remote?.files ?? directory?.files;
+      if (!files) throw new Error('请选择游戏目录。');
+      const next = new Catalog(await createTools(ctx.signal as AbortSignal), files);
       try {
         const verify = () => {
           check(ctx);
-          if (before !== generation) throw new Error('来源已变化。');
+          if (before !== generation) throw new DOMException('来源已变化。', 'AbortError');
+          if (cdn) manifests.get(ref, ctx.language);
         };
         verify();
-        const opened = await next.connect(ref, input.locale, bundle.labels.classic_rift.zh, verify);
+        const opened = await next.connect(ref, locale, bundle.labels.classic_rift.zh, verify);
         verify();
+        // 确认新来源可用后再释放原目录、试听和凭据，取消或失败不影响原会话。
+        reset();
+        choice = directory;
+        picked = undefined;
         catalog = next;
         return opened;
       } catch (error) {
@@ -276,7 +307,7 @@ export function createBackend(resources: Resources): Backend {
       // 联合浏览会在 familyMedia 同时查询两侧的带皮肤详情，不能使刚分配的凭据失效。
       if (!scope.skin_ids) clearListings();
       switchTo(target);
-      const details = await client.details(target);
+      const details = await client.details(target, client.signal(ctx.signal));
       if (source(ctx) !== client || subject !== subjectId(target)) throw new Error('对象已变化。');
       return structuredClone(details);
     },
@@ -355,10 +386,10 @@ export function createBackend(resources: Resources): Backend {
         replaceMedia(first, second);
         const a = reserve(ordinary, first, ctx),
           b = reserve(classic, second, ctx);
-        const checkBoth = () => {
+        const checkBoth = guard(AbortSignal.any([a.verify.signal, b.verify.signal]), () => {
           a.verify();
           b.verify();
-        };
+        });
         const left = await Listing.open(client, ordinary, first, checkBoth, true);
         let right: Listing | undefined;
         try {
@@ -474,16 +505,18 @@ export function createBackend(resources: Resources): Backend {
       if (local?.track.fragment) throw new Error(fragment);
       const read =
         local?.read ??
-        (() =>
-          session.use(task.client, position, task.check, async (listing) => {
+        ((signal: AbortSignal) => {
+          const check = guard(AbortSignal.any([signal, task.check.signal]), task.check);
+          return session.use(task.client, position, check, async (listing) => {
             const clip = listing.locate({ ...position, stamp: listing.directory.stamp });
             if (clip.track.fragment) throw new Error(fragment);
             await clip.verifySource();
-            task.check();
-            const data = await clip.read();
-            task.check();
+            check();
+            const data = await clip.read(check.signal);
+            check();
             return data;
-          }));
+          });
+        });
       current?.release();
       current = preview(position.id + (position.scope.lobby ? '.ogg' : '.wem'), read, ctx.signal, () => {
         current = undefined;
@@ -518,6 +551,8 @@ export function createBackend(resources: Resources): Backend {
       closed = true;
       reset();
       choice = undefined;
+      picked = undefined;
+      manifests.close();
     },
   };
 }

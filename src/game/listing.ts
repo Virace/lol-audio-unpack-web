@@ -1,6 +1,7 @@
 import type { EventGraph, MediaArchive } from 'league-tools-web';
 import type { Directory, Position, RawEvent, RawTrack, TrackScope } from '../../contract/v1';
 import type { Catalog, Target } from './catalog';
+import type { Check } from './archives';
 import { Banks, claims, kind, maxBytes, mediaPath, pathsOf, skinIds, sorted, type Group } from './banks';
 import { eventBank, relations, type Locations } from './events';
 import { groupAudio, markOrdinary } from './sharing';
@@ -9,6 +10,17 @@ import { annotate } from './semantics';
 type Clip = { track: RawTrack; verify: () => Promise<void>; read: () => Promise<Uint8Array> };
 const key = (id: number, source: string) => JSON.stringify([id, source]);
 const eventKey = (category: string, name: string, hash?: number) => JSON.stringify([category, name, hash]);
+
+// 分片读取中断时不可签发残缺目录。原件本身损坏仍按原规则列出可用部分并说明缺口。
+function checkRead(check: Check, error: unknown) {
+  check();
+  if (
+    error instanceof Error &&
+    'error_code' in error &&
+    (error.error_code === 'unavailable' || error.error_code === 'expired')
+  )
+    throw error;
+}
 
 function mergeEvents(groups: { skins: number[]; rows: RawEvent[] }[]) {
   const merged = new Map<string, RawEvent>();
@@ -39,7 +51,7 @@ export class Listing {
     this.directory.tracks.push(clip.track);
   }
 
-  static async open(catalog: Catalog, target: Target, scope: TrackScope, check: () => void, joint = false) {
+  static async open(catalog: Catalog, target: Target, scope: TrackScope, check: Check, joint = false) {
     const listing = new Listing();
     try {
       if (scope.lobby) {
@@ -48,11 +60,11 @@ export class Listing {
       } else {
         const ids = skinIds(scope.skin_ids);
         if (!target.map) {
-          const { skins } = await catalog.details(target);
+          const { skins } = await catalog.details(target, check.signal);
           if (!ids.every((n) => skins.some((s) => s.skin === n))) throw new Error('该皮肤不在当前客户端中。');
         }
         check();
-        listing.banks = new Banks(catalog, await catalog.archives(target), check);
+        listing.banks = new Banks(catalog, await catalog.archives(target, check.signal), check);
         await listing.browse(listing.banks, target, ids, scope.category, joint);
       }
       check();
@@ -83,8 +95,8 @@ export class Listing {
           for (const path of bankPath) basePaths.add(path.toLowerCase());
           for (const { name, hash } of events) baseEvents.add(eventKey(category, name, hash));
         }
-      } catch {
-        check();
+      } catch (error) {
+        checkRead(check, error);
         warnings.push('无法核实原皮共用内容。');
       }
     }
@@ -102,7 +114,7 @@ export class Listing {
         try {
           part = await banks.open(hit);
         } catch (err) {
-          check();
+          checkRead(check, err);
           warnings.push(source + ' · ' + (err as Error).message);
           continue;
         }
@@ -118,7 +130,7 @@ export class Listing {
           if (damaged.has(record.offset)) track.issue = '该媒体位置恢复不完整。';
           this.add({ track, verify: () => catalog.verify(hit.name), read: () => archive.readWem(record) });
           const places = positions.get(id) ?? [];
-          places.push({ source, path, archive });
+          places.push({ track, path, archive });
           positions.set(id, places);
         }
       }
@@ -134,7 +146,7 @@ export class Listing {
       if (places.length < 2) continue;
       clip.track.multiple = true;
       if (issue || !/\.bnk$/i.test(source) || bytes > maxBytes) continue;
-      const sample = places.find((p) => p.source === source)!;
+      const sample = places.find((p) => p.track === clip.track)!;
       const candidates = new Map<string, MediaArchive>();
       for (const p of places) {
         if (!/\.wpk$/i.test(p.path) || kind(p.path) !== type) continue;
@@ -142,7 +154,7 @@ export class Listing {
           type === 'MUS' ||
           scopes.some((s) => s.prefetch.get(id)?.some((paths) => paths.has(sample.path) && paths.has(p.path)))
         )
-          candidates.set(p.source, p.archive);
+          candidates.set(p.track.source, p.archive);
       }
       if (!candidates.size) continue;
       check();
@@ -162,7 +174,7 @@ export class Listing {
     this.link = () => {
       const results = scopes.map(({ group, graph, ready, visible }) => ({
         skins: group.skins,
-        rows: relations(group.units, graph, ready, archives, visible),
+        rows: relations(group.units, graph, ready, archives, visible, !target.map && !warnings.length),
       }));
       const rows = ids.length > 1 ? mergeEvents(results) : results[0].rows;
       for (const row of rows) if (baseEvents.has(eventKey(row.category, row.name, row.hash))) row.base = true;
@@ -205,7 +217,7 @@ export class Listing {
           prefetch.set(mediaId, refs);
         }
       } catch (err) {
-        banks.check();
+        checkRead(banks.check, err);
         this.directory.warnings!.push(path + ' · ' + (err as Error).message);
       }
     }
@@ -259,14 +271,15 @@ export class Listing {
     )
       throw new Error('媒体位置已失效，请重新选择。');
     const { track } = clip;
+    const files = this.banks?.files;
     const filename = track.id + (track.lobby ? '.ogg' : '.wem');
     return {
       track,
       filename,
       verifySource: clip.verify,
-      async read() {
+      async read(signal?: AbortSignal) {
         if (!track.bytes || track.bytes > maxBytes) throw new Error('原件长度超出读取范围。');
-        const data = await clip.read();
+        const data = await (files ? files.read(signal, clip.read) : clip.read());
         if (data.length !== track.bytes) throw new Error('原件长度与记录不符。');
         if (track.lobby && new TextDecoder().decode(data.subarray(0, 4)) !== 'OggS')
           throw new Error('大厅原件缺少 Ogg 文件头。');

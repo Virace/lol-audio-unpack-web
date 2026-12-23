@@ -9,6 +9,7 @@ import { createBackend } from '../dist/backend.js';
 
 const repository = 'Virace/lol-audio-unpack-web';
 const version = project.version;
+const api = { major: 1, minor: 1 };
 const prefix = 'lol-audio-unpack-web-' + version;
 const sha256 = (data) => hash('sha256', data);
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
@@ -62,7 +63,8 @@ if (source) {
       request_id: 'package',
       signal: new AbortController().signal,
     });
-    assert.deepEqual(info.api, { major: 1, minor: 0 });
+    assert.deepEqual(info.api, api);
+    assert(info.capabilities.riotCdn && typeof provider.inspectManifest === 'function');
     assert.equal(info.backend.version, version);
     assert.equal(info.resources.revision, resources.revision);
   } finally {
@@ -74,7 +76,7 @@ const manifest = {
   repository,
   commit,
   backend: version,
-  api: { major: 1, minor: 0 },
+  api,
   min_workbench: '1.1.0',
   resources,
   dependencies: project.dependencies,

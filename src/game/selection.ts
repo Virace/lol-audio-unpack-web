@@ -1,6 +1,7 @@
 import type { Position, TrackScope } from '../../contract/v1';
 import { skinIds } from './banks';
 import type { Catalog } from './catalog';
+import type { Check } from './archives';
 import { Listing } from './listing';
 
 export function scopeKey(scope: TrackScope) {
@@ -29,7 +30,7 @@ export class Selection {
   async use<T>(
     client: Catalog,
     item: Position,
-    check: () => void,
+    check: Check,
     run: (listing: Listing) => Promise<T>,
     active?: Listing,
   ) {

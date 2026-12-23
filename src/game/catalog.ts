@@ -1,6 +1,6 @@
-import type { Details, Entry, Language, Opened, RawTrack, TrackScope } from '../../contract/v1';
+import type { Cancellation, Details, Entry, Language, Opened, RawTrack, TrackScope } from '../../contract/v1';
 import { Archives, type Tools } from './archives';
-import { champs, maps, Files } from './files';
+import { champs, maps, type GameFiles } from './files';
 import { Names } from './names';
 
 const assetsRoot = 'plugins/rcp-be-lol-game-data/global/';
@@ -12,12 +12,19 @@ export class Catalog {
   private heroes = new Map<string, Entry>();
   private names?: Names;
   private closed = false;
+  private readonly lifetime = new AbortController();
+  private readonly numbered = new Map<string, number[]>();
   source!: Opened;
 
   constructor(
     readonly tools: Tools,
-    private files: Files,
+    private files: GameFiles,
   ) {}
+
+  // 窗口契约中的 Cancellation 是来自工作台窗口的 AbortSignal。
+  signal(request: Cancellation, ...others: AbortSignal[]) {
+    return AbortSignal.any([this.lifetime.signal, request as AbortSignal, ...others]);
+  }
 
   packages(locale: string) {
     if (this.closed) throw new DOMException('来源已关闭。', 'AbortError');
@@ -84,10 +91,11 @@ export class Catalog {
         });
       }
     } else {
-      // 缺少资料包时只用根包定位原皮，不把文件名当作已核实的互动对象名单。
+      // 缺少资料包时只用根包定位英雄，不把文件名当作已核实的互动对象名单。
       for (const file of this.files.list(champs)) {
         const alias = /^([a-z0-9]+)\.wad\.client$/i.exec(file)?.[1];
-        if (!alias) continue;
+        if (!alias || (this.files.remote && !this.files.has(champs + '/' + alias + '.' + locale + '.wad.client')))
+          continue;
         this.targets.set(alias, { alias });
         entries.push({ group: 'champion', id: alias, name: alias });
       }
@@ -96,6 +104,7 @@ export class Catalog {
     for (const file of this.files.list(maps)) {
       const match = /^(Common|Map(\d+))\.wad\.client$/i.exec(file);
       if (!match) continue;
+      if (this.files.remote && !this.files.has(maps + '/' + match[1] + '.' + locale + '.wad.client')) continue;
       const id = Number(match[2] || 0);
       const key = 'map:' + id;
       if (this.targets.has(key)) throw new Error('重复的地图标识 · ' + key);
@@ -150,8 +159,36 @@ export class Catalog {
     return target;
   }
 
-  async details(target: Target): Promise<Details> {
+  private async numbers(target: Target, signal?: AbortSignal) {
+    const saved = this.numbered.get(target.alias);
+    if (saved) return saved;
+    // GAME 没有 LCU 名单。只读主包目录中的 BIN 哈希，不加载每款皮肤的声明或猜测完整 ID。
+    const files = await Archives.open(
+      this.files,
+      [champs + '/' + target.alias + '.wad.client'],
+      this.tools,
+      signal,
+    );
+    try {
+      const prefix = 'data/characters/' + target.alias.toLowerCase() + '/skins/skin';
+      const ids: number[] = [];
+      for (let n = 0; n < 1000; n++) {
+        if (files.find(prefix + n + '.bin').length) ids.push(n);
+      }
+      if (ids[0] !== 0) throw new Error('未找到原皮肤声明。');
+      this.numbered.set(target.alias, ids);
+      return ids;
+    } finally {
+      files.close();
+    }
+  }
+
+  async details(target: Target, signal?: AbortSignal): Promise<Details> {
     if (target.map) return { skins: [], abilities: {} };
+    if (this.files.remote) {
+      const ids = await this.numbers(target, signal);
+      return { skins: ids.map((skin) => ({ skin, name: skin ? '皮肤 ' + skin : '原皮肤' })), abilities: {} };
+    }
     if (!this.names || !target.id) return { skins: [{ skin: 0, name: '原皮肤' }], abilities: {} };
     return (await this.names.details(target.id)).details;
   }
@@ -160,7 +197,8 @@ export class Catalog {
     return this.names?.language(lang);
   }
 
-  async skinNumbers(target: Target) {
+  async skinNumbers(target: Target, signal?: AbortSignal) {
+    if (this.files.remote) return this.numbers(target, signal);
     if (!this.names || !target.id) throw new Error('缺少完整的皮肤名单。');
     return this.names.skinNumbers(target.id);
   }
@@ -188,7 +226,7 @@ export class Catalog {
     return entry && this.names?.subject(entry, number);
   }
 
-  async archives(target: Target) {
+  async archives(target: Target, signal?: AbortSignal) {
     const dir = (target.map ? maps : champs) + '/';
     const language = this.source.locale;
     const alias = target.prime?.alias ?? target.alias;
@@ -199,7 +237,7 @@ export class Catalog {
       const common = dir + 'Common.' + language + '.wad.client';
       if (this.files.has(common)) paths.push(common);
     }
-    return Archives.open(this.files, paths, this.tools);
+    return Archives.open(this.files, paths, this.tools, signal);
   }
 
   // 已解压的条目可能命中缓存。交付与试听前重新打开原始 WAD，核对版本和读权限。
@@ -247,6 +285,7 @@ export class Catalog {
 
   close() {
     this.closed = true;
+    this.lifetime.abort();
     for (const group of this.assets.values())
       void group.then(
         (g) => g.close(),

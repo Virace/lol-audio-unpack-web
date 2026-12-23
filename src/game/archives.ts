@@ -3,14 +3,25 @@ import {
   createMedia,
   createWad,
   instantiate,
-  rangeSource,
   type Decompress,
   type Wad,
   type WadEntry,
 } from 'league-tools-web';
 import wasmUrl from 'league-tools-web/all.wasm?url';
 import { ZSTDDecoder } from 'zstddec';
-import type { Files } from './files';
+import type { GameFiles } from './files';
+
+// 同步检查与底层区间读取共用同一信号，既能丢弃迟到结果，也能停掉仍在传输的分片。
+export function guard(signal: AbortSignal, verify: () => void) {
+  return Object.assign(
+    () => {
+      signal.throwIfAborted();
+      verify();
+    },
+    { signal },
+  );
+}
+export type Check = ReturnType<typeof guard>;
 
 const limit = 256 * 1024 ** 2;
 const zstd = new ZSTDDecoder();
@@ -32,8 +43,8 @@ const decompress: Decompress = async (codec, bytes, size) => {
   return result;
 };
 
-export async function createTools() {
-  const response = await fetch(wasmUrl);
+export async function createTools(signal: AbortSignal) {
+  const response = await fetch(wasmUrl, { signal });
   if (!response.ok) throw new Error('无法加载 league-tools-web。');
   const wasm = await instantiate(await response.arrayBuffer());
   return { wad: await createWad(wasm), events: await createEvents(wasm), media: await createMedia(wasm) };
@@ -43,20 +54,35 @@ export type Origin = { wad: Wad; name: string; path: string; entry: WadEntry };
 
 export class Archives {
   private parts = new Map<string, Wad>();
+  private readonly lifetime = new AbortController();
+  private queue = Promise.resolve();
+  private signal: AbortSignal;
 
-  static async open(files: Files, paths: string[], tools: Tools) {
-    const archives = new Archives();
+  private constructor(
+    private remote: boolean,
+    signal?: AbortSignal,
+  ) {
+    this.signal = this.untilClosed(signal);
+  }
+
+  private untilClosed(signal?: AbortSignal) {
+    return signal ? AbortSignal.any([this.lifetime.signal, signal]) : this.lifetime.signal;
+  }
+
+  static async open(files: GameFiles, paths: string[], tools: Tools, signal?: AbortSignal) {
+    const archives = new Archives(files.remote, signal);
     try {
       for (const path of paths) {
+        signal?.throwIfAborted();
         const item = await files.open(path);
         const name = item.path.replace(/^Game\//i, '');
-        const input = rangeSource(item.file);
+        const input = item.file;
         const wad = await tools.wad.open(
           {
             size: input.size,
             readAt(offset, length) {
               if (length > limit) throw new Error('单次读取超过 256 MiB。');
-              return input.readAt(offset, length);
+              return input.readAt(offset, length, archives.signal);
             },
           },
           { name, decompress },
@@ -68,6 +94,22 @@ export class Archives {
       archives.close();
       throw error;
     }
+  }
+
+  // 绑定把区间源固定到 WAD。目录建好后，试听、参数和交付各用自己的取消信号，
+  // 同一组远端窗口按次借用，不能把先前加载列表的信号带到新的读取里。
+  read<T>(signal: AbortSignal | undefined, run: () => Promise<T>) {
+    if (!this.remote) return run();
+    const reading = this.queue.then(() => {
+      this.signal = this.untilClosed(signal);
+      this.signal.throwIfAborted();
+      return run();
+    });
+    this.queue = reading.then(
+      () => {},
+      () => {},
+    );
+    return reading;
   }
 
   find(path: string): Origin[] {
@@ -87,6 +129,7 @@ export class Archives {
   }
 
   close() {
+    this.lifetime.abort();
     for (const wad of this.parts.values()) wad.close();
     this.parts.clear();
   }

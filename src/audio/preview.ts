@@ -4,7 +4,7 @@ import AudioWorker from './stream-worker.ts?worker';
 
 export function preview(
   name: string,
-  read: () => Promise<Uint8Array<ArrayBuffer>>,
+  read: (signal: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>,
   signal: Cancellation,
   onRelease: () => void,
 ): PreviewSession {
@@ -21,6 +21,7 @@ export function preview(
   let speed = 1;
   let released = false;
   let paused = false;
+  let reading: AbortController | undefined;
 
   function change(patch: Partial<PreviewState>) {
     if (released) return;
@@ -40,6 +41,8 @@ export function preview(
   }
   function clear() {
     token++;
+    reading?.abort();
+    reading = undefined;
     for (const node of queue.keys()) {
       node.onended = null;
       node.stop();
@@ -132,7 +135,8 @@ export function preview(
           if (current === token && !paused && queue.size) change({ phase: 'playing' });
           return;
         }
-        const [, bytes] = await Promise.all([started, read()]);
+        reading = new AbortController();
+        const [, bytes] = await Promise.all([started, read(reading.signal)]);
         if (token === current) worker.postMessage({ op: 'open', token, name, bytes, region }, [bytes.buffer]);
       } catch (error) {
         if (token === current) fail(error as Error);

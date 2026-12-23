@@ -50,7 +50,7 @@ export type LocalSource = {
   name_locales?: NameLocales;
 };
 
-/** 本机来源使用 client + locale 或 library。可注入的来源用 source_ref + source_stamp。 */
+/** 本机目录使用 client + locale，媒体库沿用 library 规则。CDN 和注入来源使用 source_ref + source_stamp + locale。 */
 export type TrackScope = {
   source_ref?: string;
   source_stamp?: string;
@@ -103,7 +103,7 @@ export type SkinLink = {
   prime_positions: number | null;
 };
 export type SkinFamily = { ordinary: FamilySide; classic: FamilySide; links: SkinLink[] };
-/** HTTP 要求 client。由其他适配器提供的来源使用成对的 source_ref 和 source_stamp。 */
+/** 本机目录要求 client。CDN 和注入来源使用成对的 source_ref 和 source_stamp。 */
 export type SourceScope = Pick<TrackScope, 'client' | 'source_ref' | 'source_stamp'> & { locale: string };
 export type FamilyQuery = SourceScope & {
   champion: string;

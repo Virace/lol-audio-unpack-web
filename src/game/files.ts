@@ -1,3 +1,5 @@
+import { rangeSource, type RangeSource } from 'league-tools-web';
+
 const needed =
   /^(?:Game\/(?:code|content)-metadata\.json|Game\/DATA\/FINAL\/(?:Champions|Maps\/Shipping)\/[^/]+\.wad\.client|(?:LeagueClient\/)?Plugins\/rcp-be-lol-game-data\/[^/]+-assets[^/]*\.wad)$/i;
 const wrongFolder = '请选择包含 Game/DATA/FINAL 的客户端根目录。';
@@ -18,38 +20,30 @@ async function folder(root: FileSystemDirectoryHandle, path: string) {
   }
 }
 
-type Location = { path: string; file: FileSystemFileHandle };
+export type GameSource = Pick<RangeSource, 'size'> & {
+  readAt(offset: bigint, length: number, signal?: AbortSignal): Promise<Uint8Array> | Uint8Array;
+};
 
-export class Files {
-  private items = new Map<string, Location>();
-  private stamps = new Map<FileSystemFileHandle, [number, number]>();
+/** 目录和清单共用逻辑路径与配音判定，实际读取始终回到当前来源。 */
+export abstract class GameFiles<T = unknown> {
+  private items = new Map<string, { path: string; file: T }>();
   rootName = '';
   assets = '';
+  readonly remote: boolean = false;
 
-  private register(path: string, file: FileSystemFileHandle) {
+  abstract open(path: string): Promise<{ path: string; file: GameSource }>;
+  abstract versions(): Promise<Record<string, string>>;
+
+  protected register(path: string, file: T) {
     const key = path.toLowerCase();
-    if (this.items.has(key)) throw new Error('同名来源不唯一，请核对安装目录 · ' + path);
+    if (this.items.has(key)) throw new Error('同名来源不唯一 · ' + path);
     this.items.set(key, { path, file });
   }
 
-  async scan(source: FileSystemDirectoryHandle) {
-    this.rootName = source.name;
-    // 只枚举几个相关目录。打开页面时不扫描其它文件，也不获取游戏目录的写权限。
-    await Promise.all(
-      ['Game', champs, maps, ...assetFolders].map(async (path) => {
-        const dir = await folder(source, path);
-        if (!dir) return;
-        for await (const entry of dir.values()) {
-          const name = path + '/' + entry.name;
-          if (entry.kind === 'file' && needed.test(name)) this.register(name, entry);
-        }
-      }),
-    );
-    if (!this.list(champs).length && !this.list(maps).length)
-      throw new Error('未找到英雄或地图资源。' + wrongFolder);
-    const found = assetFolders.filter((path) => this.list(path).length);
-    if (found.length > 1) throw new Error('存在多个 rcp-be-lol-game-data 资料目录，请核对安装目录。');
-    this.assets = found[0] ?? '';
+  protected lookup(path: string) {
+    const item = this.items.get(path.toLowerCase());
+    if (!item) throw new Error('找不到文件 · ' + path);
+    return item;
   }
 
   locales() {
@@ -77,18 +71,44 @@ export class Files {
   has(path: string) {
     return this.items.has(path.toLowerCase());
   }
+}
 
-  async open(path: string) {
-    const item = this.items.get(path.toLowerCase());
-    if (!item) throw new Error('找不到文件 · ' + path);
-    const file = item.file;
+export class Files extends GameFiles<FileSystemFileHandle> {
+  private stamps = new Map<FileSystemFileHandle, [number, number]>();
+
+  async scan(source: FileSystemDirectoryHandle) {
+    this.rootName = source.name;
+    // 只枚举几个相关目录。打开页面时不扫描其它文件，也不获取游戏目录的写权限。
+    await Promise.all(
+      ['Game', champs, maps, ...assetFolders].map(async (path) => {
+        const dir = await folder(source, path);
+        if (!dir) return;
+        for await (const entry of dir.values()) {
+          const name = path + '/' + entry.name;
+          if (entry.kind === 'file' && needed.test(name)) this.register(name, entry);
+        }
+      }),
+    );
+    if (!this.list(champs).length && !this.list(maps).length)
+      throw new Error('未找到英雄或地图资源。' + wrongFolder);
+    const found = assetFolders.filter((path) => this.list(path).length);
+    if (found.length > 1) throw new Error('存在多个 rcp-be-lol-game-data 资料目录，请核对安装目录。');
+    this.assets = found[0] ?? '';
+  }
+
+  private async current(file: FileSystemFileHandle) {
     const current = await file.getFile();
     const stamp = this.stamps.get(file);
     if (stamp && (stamp[0] !== current.size || stamp[1] !== current.lastModified)) {
       throw new Error('游戏文件已变化，请重新选择游戏目录 · ' + file.name);
     }
     this.stamps.set(file, [current.size, current.lastModified]);
-    return { file: current, path: item.path };
+    return current;
+  }
+
+  async open(path: string) {
+    const item = this.lookup(path);
+    return { file: rangeSource(await this.current(item.file)), path: item.path };
   }
 
   async versions() {
@@ -96,7 +116,7 @@ export class Files {
     for (const kind of ['code', 'content']) {
       const path = 'Game/' + kind + '-metadata.json';
       if (!this.has(path)) continue;
-      const { file } = await this.open(path);
+      const file = await this.current(this.lookup(path).file);
       if (file.size > 65536) throw new Error('版本文件过大 · ' + path);
       const row = JSON.parse(await file.text());
       if (typeof row.version !== 'string') throw new Error('无效的版本标识 · ' + path);

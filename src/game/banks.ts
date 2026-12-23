@@ -1,6 +1,6 @@
 import type { BankUnit, EntryWindow, MediaArchive, MediaRecord } from 'league-tools-web';
 import type { LocationHit, Owner, RawTrack, Skin } from '../../contract/v1';
-import type { Archives, Origin } from './archives';
+import type { Archives, Check, Origin } from './archives';
 import type { Catalog, Target } from './catalog';
 import { eventBank } from './events';
 
@@ -32,7 +32,7 @@ export class Banks {
   constructor(
     readonly catalog: Catalog,
     readonly files: Archives,
-    readonly check: () => void,
+    readonly check: Check,
   ) {}
 
   async units(target: Target, skin: number) {
@@ -71,7 +71,7 @@ export class Banks {
   }
 
   async allClaims(target: Target, category?: string) {
-    const ids = target.map ? [0] : await this.catalog.skinNumbers(target);
+    const ids = target.map ? [0] : await this.catalog.skinNumbers(target, this.check.signal);
     const paths = new Map<string, Set<number>>();
     for (const skin of ids) addClaims(paths, await this.group(target, skin, category));
     return paths;
@@ -129,10 +129,10 @@ export class Banks {
 export async function inspect<T>(
   catalog: Catalog,
   target: Target,
-  check: () => void,
+  check: Check,
   read: (banks: Banks) => Promise<T>,
 ) {
-  const banks = new Banks(catalog, await catalog.archives(target), check);
+  const banks = new Banks(catalog, await catalog.archives(target, check.signal), check);
   try {
     check();
     const result = await read(banks);

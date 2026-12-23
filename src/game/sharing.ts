@@ -2,6 +2,7 @@ import type { BankUnit } from 'league-tools-web';
 import type { FamilySide, RawTrack, Skin, SkinFamily, SkinLink, SkinSharing, TrackScope } from '../../contract/v1';
 import { Banks, claims, depth, inspect, kind, maxBytes, mediaPath, pathsOf, skinIds } from './banks';
 import type { Catalog, Target } from './catalog';
+import type { Check } from './archives';
 
 type Declaration = { paths: Set<string>; banks: Set<string>; events: Set<string> };
 type Audio = { source: string; id: number; bytes: number; read: () => Promise<Uint8Array> };
@@ -339,7 +340,7 @@ async function exclusiveLobby(client: Catalog, target: Target, tracks: RawTrack[
   return keep;
 }
 
-export async function exclusive(client: Catalog, scope: TrackScope, tracks: RawTrack[], check: () => void) {
+export async function exclusive(client: Catalog, scope: TrackScope, tracks: RawTrack[], check: Check) {
   check();
   const target = client.target(scope);
   const ids = skinIds(scope.skin_ids);

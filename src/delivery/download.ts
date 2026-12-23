@@ -7,6 +7,7 @@ import type {
   SampleFormat,
 } from '../../contract/v1';
 import type { Catalog } from '../game/catalog';
+import type { Check } from '../game/archives';
 import type { Listing } from '../game/listing';
 import type { Selection } from '../game/selection';
 import { exclusive } from '../game/sharing';
@@ -77,7 +78,7 @@ type Job = {
   bundle: Resources;
   session: Selection;
   active: (item: Position) => Listing | undefined;
-  check: () => void;
+  check: Check;
 };
 type Preview = DeliveryPreview & { content?: Blob };
 
@@ -138,7 +139,7 @@ export async function prepare(job: Job, input: Options, submit = false): Promise
           if (!names.length) throw new Error('没有可用的导出路径。');
           for (const file of names) files.push(reserve(file, used));
           if (!submit) continue;
-          const data = await clip.read();
+          const data = await clip.read(check.signal);
           check();
           const original = input.format !== 'wav' ? new Blob([data]) : undefined;
           const wav =
