@@ -13,7 +13,7 @@ async function folder(root: FileSystemDirectoryHandle, path: string) {
     for (const name of path.split('/')) current = await current.getDirectoryHandle(name);
     return current;
   } catch (e) {
-    if (e instanceof DOMException && e.name === 'NotFoundError') return null;
+    if (e && typeof e === 'object' && 'name' in e && e.name === 'NotFoundError') return null;
     throw e;
   }
 }

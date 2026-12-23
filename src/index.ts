@@ -232,7 +232,8 @@ export function createBackend(resources: Resources): Backend {
         root = await choose(input);
       } catch (error) {
         check(ctx);
-        if (error instanceof DOMException && error.name === 'AbortError') return { status: 'cancelled' };
+        if (error && typeof error === 'object' && 'name' in error && error.name === 'AbortError')
+          return { status: 'cancelled' };
         return { status: 'unavailable' };
       }
       check(ctx);

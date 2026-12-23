@@ -33,9 +33,23 @@ aube run build
 
 `check` 运行 TypeScript 检查，`build` 也会先检查。将整个 `dist/` 作为一个单元交给宿主，保留 `backend.js`、`assets/` 和 `NOTICE.txt` 的相对位置。`assets/` 内含 Worker、动态模块与 WASM。本仓没有 HTML 入口。发行时运行 `npm run package`，配套资源、发行附件和工作台通知见[交付说明](RELEASING.md)。在同一目录开发时沿用初次安装的包管理器，避免混用两种依赖布局。
 
+## 功能验收
+
+每次改动按受影响的功能选场景。先明确用户要完成的操作、可观察的结果和应保持不变的行为。预期取自已确认的需求、[工作台契约](../lol-audio-unpack-workbench/contract/v1/README.md)或[真实客户端对照](docs/features.md#真实客户端对照)。旧版有缺陷时用它复现问题，修复结果按独立预期判断。
+
+1. 除本次要改变的条件外，保持客户端、配音、资源修订、输入和配置一致。能复用对照脚本时，用同一脚本跑旧版和最终构建，逐项解释差异。新功能没有旧结果时直接按预期验收。性能优化先核对结果，再比较同一操作的耗时和资源占用。
+2. 从实际入口操作，直到下游用到改动并产生最终结果。API 变更用配套工作台核对，涉及兼容性时再走仍承诺支持的旧调用。按影响复核取消、重试、切源或刷新等分支。依赖浏览器权限、资源加载或 Worker 时，用[带站点响应头的配对页面](RELEASING.md#本地配对验收)验证。
+3. 交付时说清测了哪个版本、输入和操作，预期是什么，改动前后实际得到什么，哪些环节仍未验证。复用已有脚本和实测记录时核对版本与环境。类型检查、打包和替身验证各自只覆盖实际执行的步骤。
+
+| 改动 | 至少要观察到的结果 |
+| --- | --- |
+| 目录、配音或归档读取 | 从选择根目录走到选配音、加载名单、检索已知事件并读到对应原件。仅列出配音还没有触发首次解压 |
+| 事件或媒体 API | 工作台能用返回的范围、凭据和来源找到正确位置。用同号多来源样本核对所选原件，防止条数相同却选错文件 |
+| 试听或导出 | 试听核对播放进度和结束状态。导出从未试听的选择开始，核对成品内容和路径，ZIP 要解包检查。分别说明设备出声和写盘的实测范围 |
+
 ## 接入工作台
 
-沿用 API 1.0 和资源格式 1。多文件预览、站点偏好和位置收藏要求包含 `ade20cc` 的[工作台源码](../lol-audio-unpack-workbench/README.md)或对应的新发行包。已发布的 v1.0.0 不含这些入口。本仓的[六份类型快照](contract/v1/index.ts)与更新后的本地 `-contract.zip` 逐文件核对，仅参与类型检查。升级时按工作台发行清单核对接入包和文件摘要，同步 `contract/v1/` 下的 `index.ts`、`operations.ts`、`playback.ts` 和三份 `wire-*.ts`。使用 [LAU 资源生成器](../../Python/lol-audio-unpack/lol_audio_unpack/web/resources.py) 的完整输出，保留原修订。需要生成时在 **LAU 主仓** 运行，输出文件须尚不存在。
+沿用 API 1.0 和资源格式 1。多文件预览、站点偏好和位置收藏要求包含 `ade20cc` 的[工作台源码](../lol-audio-unpack-workbench/README.md)或对应的新发行包。已发布的 v1.0.0 不含这些入口。本仓的[六份类型快照](contract/v1/index.ts)仅参与类型检查，尚未引入可选的 Riot CDN 接口。升级时按工作台发行清单核对同一份 `-contract.zip` 和文件摘要，同步 `contract/v1/` 下的 `index.ts`、`operations.ts`、`playback.ts` 和三份 `wire-*.ts`。使用 [LAU 资源生成器](../../Python/lol-audio-unpack/lol_audio_unpack/web/resources.py) 的完整输出，保留原修订。需要生成时在 **LAU 主仓** 运行，输出文件须尚不存在。
 
 ~~~powershell
 uv run --locked python -B -m lol_audio_unpack.web.resources --output lau-resources-v1.json
@@ -55,7 +69,9 @@ await workbench.ready;
 // 宿主卸载或切换后端时调用 workbench.close()。
 ~~~
 
-每次挂载使用独立实例。启动握手只返回身份、能力和资料。点击选择或拖入文件夹时才获取只读目录句柄。选择包含 `Game/DATA/FINAL` 的安装根目录。英雄目录 `Champions` 或地图目录 `Maps/Shipping` 至少有一组配套的基础包与语言包。多语言由工作台提示选择，具体对象缺少所选语言时提示切换。
+每次挂载使用独立实例。启动握手只返回身份、能力和资料。上例由后端在点击时打开只读目录选择器。使用支持[目录授权与恢复](../lol-audio-unpack-workbench/contract/v1/README.md#权限与恢复)的工作台时，同源宿主可给 `mountWorkbench` 传第三个参数 `{ directoryHandles: true }`。此时点选、拖放和恢复都由工作台通过 `drop` 传入只读句柄。恢复时由工作台先查询权限，需要重新授权时等待用户点击。
+
+请选择包含 `Game/DATA/FINAL` 的安装根目录。英雄目录 `Champions` 或地图目录 `Maps/Shipping` 至少有一组配套的基础包与语言包。多语言由工作台提示选择，具体对象缺少所选语言时提示切换。
 
 名称来自安装根目录或 `LeagueClient` 下的 `Plugins/rcp-be-lol-game-data`。有对应资料时，工作台可切换随界面或随配音显示。缺少名单时只用英雄内部名和原皮、地图编号，保留能从声明确定的动作和原名。缺资料时无法核实的关联对象和大厅原件不显示。
 
