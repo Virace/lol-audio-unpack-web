@@ -9,7 +9,8 @@ import {
 } from 'league-tools-web';
 import wasmUrl from 'league-tools-web/all.wasm?url';
 import { ZSTDDecoder } from 'zstddec';
-import type { GameFiles } from './files';
+import { Readers } from '../reads';
+import type { GameFiles, GameSource } from './files';
 
 // 同步检查与底层区间读取共用同一信号，既能丢弃迟到结果，也能停掉仍在传输的分片。
 export function guard(signal: AbortSignal, verify: () => void) {
@@ -52,14 +53,26 @@ export async function createTools(signal: AbortSignal) {
 export type Tools = Awaited<ReturnType<typeof createTools>>;
 export type Origin = { wad: Wad; name: string; path: string; entry: WadEntry };
 
+// 远端按有限并发读取互不依赖的目录和声明。结果仍按原顺序参与来源匹配。
+export async function readInOrder<T, U>(remote: boolean, items: T[], load: (item: T) => Promise<U>) {
+  const pending = items.entries();
+  const results: U[] = [];
+  const run = async () => {
+    for (const [index, item] of pending) results[index] = await load(item);
+  };
+  await Promise.all(Array.from({ length: Math.min(remote ? 6 : 1, items.length) }, run));
+  return results;
+}
+
 export class Archives {
-  private parts = new Map<string, Wad>();
+  private parts = new Map<string, { wad: Wad; input: GameSource }>();
+  private readers = new Map<string, Readers>();
   private readonly lifetime = new AbortController();
   private queue = Promise.resolve();
   private signal: AbortSignal;
 
   private constructor(
-    private remote: boolean,
+    readonly remote: boolean,
     signal?: AbortSignal,
   ) {
     this.signal = this.untilClosed(signal);
@@ -72,8 +85,8 @@ export class Archives {
   static async open(files: GameFiles, paths: string[], tools: Tools, signal?: AbortSignal) {
     const archives = new Archives(files.remote, signal);
     try {
-      for (const path of paths) {
-        signal?.throwIfAborted();
+      const order = await readInOrder(files.remote, paths, async (path) => {
+        archives.signal.throwIfAborted();
         const item = await files.open(path);
         const name = item.path.replace(/^Game\//i, '');
         const input = item.file;
@@ -82,18 +95,40 @@ export class Archives {
             size: input.size,
             readAt(offset, length) {
               if (length > limit) throw new Error('单次读取超过 256 MiB。');
-              return input.readAt(offset, length, archives.signal);
+              const readers = archives.readers.get(item.path);
+              const signal = readers ? AbortSignal.any([archives.signal, readers.signal]) : archives.signal;
+              return input.readAt(offset, length, signal);
             },
           },
           { name, decompress },
         );
-        archives.parts.set(item.path, wad);
-      }
+        // 另一份包先失败时，迟到的目录也要释放。
+        if (archives.signal.aborted) {
+          wad.close();
+          archives.signal.throwIfAborted();
+        }
+        archives.parts.set(item.path, { wad, input });
+        return item.path;
+      });
+      archives.parts = new Map(order.map((name) => [name, archives.parts.get(name)!]));
       return archives;
     } catch (error) {
       archives.close();
       throw error;
     }
+  }
+
+  // 资料包的图像、译名和大厅条目可以同时读取。绑定共享同一 WAD 区间源，
+  // 按包跟踪仍在使用它的调用，取消一张图不会中断其他正在读取的条目。
+  asset({ name, wad, entry }: Origin, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (!this.remote) return wad.readEntry(entry);
+    let readers = this.readers.get(name);
+    if (!readers || readers.signal.aborted) {
+      readers = new Readers();
+      this.readers.set(name, readers);
+    }
+    return readers.wait(signal, wad.readEntry(entry));
   }
 
   // 绑定把区间源固定到 WAD。目录建好后，试听、参数和交付各用自己的取消信号，
@@ -112,9 +147,30 @@ export class Archives {
     return reading;
   }
 
+  async prefetch(paths: string[]) {
+    if (!this.remote) return;
+    const groups = new Map<GameSource, { offset: bigint; length: bigint }[]>();
+    for (const path of paths) {
+      let hit: Origin;
+      try {
+        hit = this.unique(path);
+      } catch {
+        // 缺失或不唯一的条目交给原查询处理，不提前读取任一候选。
+        continue;
+      }
+      const { input } = this.parts.get(hit.name)!;
+      const { offset, compressedSize, size } = hit.entry;
+      if (!compressedSize || size > limit || compressedSize > limit) continue;
+      const ranges = groups.get(input) ?? [];
+      ranges.push({ offset, length: BigInt(compressedSize) });
+      groups.set(input, ranges);
+    }
+    for (const [input, ranges] of groups) if (ranges.length > 1) await input.prefetch?.(ranges, this.signal);
+  }
+
   find(path: string): Origin[] {
     const hits: Origin[] = [];
-    for (const [name, wad] of this.parts) {
+    for (const [name, { wad }] of this.parts) {
       const entries = wad.findEntries(path);
       if (entries.length > 1) throw new Error('WAD 内路径不唯一 · ' + path);
       if (entries.length) hits.push({ wad, name, path, entry: entries[0] });
@@ -130,7 +186,8 @@ export class Archives {
 
   close() {
     this.lifetime.abort();
-    for (const wad of this.parts.values()) wad.close();
+    this.readers.clear();
+    for (const { wad } of this.parts.values()) wad.close();
     this.parts.clear();
   }
 }

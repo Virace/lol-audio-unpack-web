@@ -6,7 +6,7 @@ const wrongFolder = '请选择包含 Game/DATA/FINAL 的客户端根目录。';
 
 export const champs = 'Game/DATA/FINAL/Champions';
 export const maps = 'Game/DATA/FINAL/Maps/Shipping';
-const plugin = 'Plugins/rcp-be-lol-game-data';
+export const plugin = 'Plugins/rcp-be-lol-game-data';
 const assetFolders = [plugin, 'LeagueClient/' + plugin];
 
 async function folder(root: FileSystemDirectoryHandle, path: string) {
@@ -22,6 +22,7 @@ async function folder(root: FileSystemDirectoryHandle, path: string) {
 
 export type GameSource = Pick<RangeSource, 'size'> & {
   readAt(offset: bigint, length: number, signal?: AbortSignal): Promise<Uint8Array> | Uint8Array;
+  prefetch?(ranges: { offset: bigint; length: bigint }[], signal: AbortSignal): Promise<void>;
 };
 
 /** 目录和清单共用逻辑路径与配音判定，实际读取始终回到当前来源。 */

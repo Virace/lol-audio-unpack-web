@@ -69,8 +69,8 @@ export type Feature =
   | 'retry';
 
 export interface Capabilities {
-  /** 可选的 GAME 清单能力。版本列表随握手提供，允许仅支持手输和文件。 */
-  riotCdn?: { manifests: ManifestEntry[] };
+  /** 1.1 提供单 GAME。1.2 另声明 pairs 时支持成对检测。空数组表示只接收手动输入。 */
+  riotCdn?: { manifests: ManifestEntry[]; pairs?: ManifestPair[] };
   sources: ('game' | 'library')[];
   targets: ('champion' | 'map' | 'item')[];
   selection: 'listing' | 'session';
@@ -120,10 +120,19 @@ export type Authorization =
       status: 'cancelled' | 'denied' | 'revoked' | 'unsupported' | 'invalid' | 'unavailable' | 'expired';
     } & ErrorRecord);
 export type ManifestEntry = { manifest_id: string; version: string };
-export type ManifestInput = ({ manifest_id: string } | { file: Uint8Array<ArrayBuffer> }) & {
+export type ManifestPair = { game: ManifestEntry; lcu: ManifestEntry };
+export type ManifestPart = { manifest_id: string } | { file: Uint8Array<ArrayBuffer> };
+/** 省略 LCU 时使用 1.1 的顶层单份输入。成对输入中每个角色独立使用 ID 或文件。 */
+export type ManifestInput = (ManifestPart | { game: ManifestPart; lcu: ManifestPart }) & {
   bundle_url?: string;
 };
-export type ManifestChoice = ManifestEntry & { source_ref: string; locales: string[]; locale?: string };
+/** 顶层身份始终属于 GAME。成对请求必须回传 lcu，source_ref 绑定整个来源。 */
+export type ManifestChoice = ManifestEntry & {
+  lcu?: ManifestEntry;
+  source_ref: string;
+  locales: string[];
+  locale?: string;
+};
 export type OpenInput = { source_ref: string; locale?: string; kind?: 'cdn' };
 export type Opened = Omit<LocalSource, 'scope'> & { source_ref: string };
 export type Position = SelectionItem & { stamp: string };

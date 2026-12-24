@@ -7,7 +7,7 @@ import { eventBank, relations, type Locations } from './events';
 import { groupAudio, markOrdinary } from './sharing';
 import { annotate } from './semantics';
 
-type Clip = { track: RawTrack; verify: () => Promise<void>; read: () => Promise<Uint8Array> };
+type Clip = { track: RawTrack; verify: () => Promise<void>; read: (signal?: AbortSignal) => Promise<Uint8Array> };
 const key = (id: number, source: string) => JSON.stringify([id, source]);
 const eventKey = (category: string, name: string, hash?: number) => JSON.stringify([category, name, hash]);
 
@@ -279,7 +279,7 @@ export class Listing {
       verifySource: clip.verify,
       async read(signal?: AbortSignal) {
         if (!track.bytes || track.bytes > maxBytes) throw new Error('原件长度超出读取范围。');
-        const data = await (files ? files.read(signal, clip.read) : clip.read());
+        const data = await (files ? files.read(signal, clip.read) : clip.read(signal));
         if (data.length !== track.bytes) throw new Error('原件长度与记录不符。');
         if (track.lobby && new TextDecoder().decode(data.subarray(0, 4)) !== 'OggS')
           throw new Error('大厅原件缺少 Ogg 文件头。');

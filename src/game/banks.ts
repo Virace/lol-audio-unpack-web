@@ -26,6 +26,13 @@ type Part = {
 };
 export type Group = { skins: number[]; units: BankUnit[] };
 
+export function binPath(target: Target, skin: number) {
+  const alias = target.alias.toLowerCase();
+  return target.map
+    ? 'data/maps/shipping/' + alias + '/' + alias + '.bin'
+    : 'data/characters/' + alias + '/skins/skin' + skin + '.bin';
+}
+
 // 一个查询持有一组物理包。经典和普通模式可共用 WAD，但各自读取本名对应的 BIN。
 export class Banks {
   private opened = new Map<string, Part>();
@@ -37,10 +44,7 @@ export class Banks {
 
   async units(target: Target, skin: number) {
     this.check();
-    const alias = target.alias.toLowerCase();
-    const path = target.map
-      ? 'data/maps/shipping/' + alias + '/' + alias + '.bin'
-      : 'data/characters/' + alias + '/skins/skin' + skin + '.bin';
+    const path = binPath(target, skin);
     const { wad, entry } = this.files.unique(path);
     if (entry.size > maxBytes) throw new Error('BIN 超出读取范围。');
     const bytes = await wad.readEntry(entry);

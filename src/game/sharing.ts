@@ -1,8 +1,8 @@
 import type { BankUnit } from 'league-tools-web';
 import type { FamilySide, RawTrack, Skin, SkinFamily, SkinLink, SkinSharing, TrackScope } from '../../contract/v1';
-import { Banks, claims, depth, inspect, kind, maxBytes, mediaPath, pathsOf, skinIds } from './banks';
+import { Banks, binPath, claims, depth, inspect, kind, maxBytes, mediaPath, pathsOf, skinIds } from './banks';
 import type { Catalog, Target } from './catalog';
-import type { Check } from './archives';
+import { readInOrder, type Check } from './archives';
 
 type Declaration = { paths: Set<string>; banks: Set<string>; events: Set<string> };
 type Audio = { source: string; id: number; bytes: number; read: () => Promise<Uint8Array> };
@@ -31,30 +31,37 @@ async function digest(item: Audio) {
 
 // 同一个物理位置直接复用。只有异位且等长的候选才需要读取原件。
 class AudioIndex {
-  private parts = new Map<string, Audio[]>();
+  private parts = new Map<string, Promise<Audio[]>>();
   private hashes = new Map<Audio, string>();
   constructor(readonly banks: Banks) {}
 
-  async bank(path: string) {
+  bank(path: string) {
     const key = path.toLowerCase();
     let positions = this.parts.get(key);
     if (!positions) {
-      const { name, archive, records, damaged } = await this.banks.open(this.banks.files.unique(path));
-      if (
-        damaged.size ||
-        records.some((r) => !r.length) ||
-        new Set(records.map((r) => r.id)).size !== records.length
-      )
-        throw new Error('无法核实媒体位置 · ' + path);
-      positions = records.map((r) => ({
-        source: name + '/' + path,
-        id: r.id,
-        bytes: r.length,
-        read: () => archive.readWem(r),
-      }));
+      positions = this.load(path).catch((error) => {
+        this.parts.delete(key);
+        throw error;
+      });
       this.parts.set(key, positions);
     }
     return positions;
+  }
+
+  private async load(path: string): Promise<Audio[]> {
+    const { name, archive, records, damaged } = await this.banks.open(this.banks.files.unique(path));
+    if (
+      damaged.size ||
+      records.some((r) => !r.length) ||
+      new Set(records.map((r) => r.id)).size !== records.length
+    )
+      throw new Error('无法核实媒体位置 · ' + path);
+    return records.map((r) => ({
+      source: name + '/' + path,
+      id: r.id,
+      bytes: r.length,
+      read: () => archive.readWem(r),
+    }));
   }
 
   async positions(paths: Iterable<string>) {
@@ -109,6 +116,7 @@ async function independent(index: AudioIndex, skins: Skin[], declared: Map<numbe
       claims.set(path, numbers);
     }
   }
+  const checks: { path: string; owner: number }[] = [];
   for (const [path, numbers] of claims) {
     if (numbers.includes(0) || /\/Base\/|_Base_/i.test(path)) continue;
     const match = /(?:\/|_)Skin(\d+)(?:\/|_)/i.exec(path);
@@ -124,13 +132,17 @@ async function independent(index: AudioIndex, skins: Skin[], declared: Map<numbe
       }
       owner = roots[0].skin;
     }
+    checks.push({ path, owner });
+  }
+  await readInOrder(index.banks.files.remote, checks, async ({ path, owner }) => {
     try {
       if ((await index.bank(path)).length) kinds.get(owner)?.add(kind(path));
-    } catch {
+    } catch (error) {
       index.banks.check();
+      if (error instanceof Error && 'error_code' in error) throw error;
       kinds.delete(owner);
     }
-  }
+  });
   return Object.fromEntries([...kinds].map(([n, values]) => [n, [...values].sort()]));
 }
 
@@ -170,16 +182,27 @@ function sharing(
 
 async function side(index: AudioIndex, target: Target, compare: boolean) {
   const { banks } = index;
-  const { skins } = await banks.catalog.details(target);
+  const { skins } = await banks.catalog.details(target, banks.check.signal);
+  await banks.files.prefetch(skins.map(({ skin }) => binPath(target, skin)));
   const declared = new Map<number, Declaration>();
   const positions = new Map<number, Set<Audio>>();
-  for (const { skin } of skins) {
+  const rows = await readInOrder(banks.files.remote, skins, async ({ skin }) => {
     try {
-      const value = declaration(await banks.units(target, skin));
-      declared.set(skin, value);
-      if (compare) positions.set(skin, await index.positions(value.paths));
-    } catch {
+      return declaration(await banks.units(target, skin));
+    } catch (error) {
       // 缺失的声明或原件不参与折叠，其他皮肤仍然可以选择。
+      banks.check();
+      if (error instanceof Error && 'error_code' in error) throw error;
+    }
+  });
+  for (const [i, value] of rows.entries()) {
+    if (!value) continue;
+    const { skin } = skins[i];
+    declared.set(skin, value);
+    if (!compare) continue;
+    try {
+      positions.set(skin, await index.positions(value.paths));
+    } catch {
       banks.check();
     }
   }

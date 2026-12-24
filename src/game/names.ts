@@ -1,4 +1,5 @@
 import type { Details, Entry, Language, Localized, NameLocales, Subject } from '../../contract/v1';
+import { cached, type Shared } from '../reads';
 
 type RecordId = { id: number; contentId?: string };
 type Hero = RecordId & { alias: string; name: string; description: string };
@@ -16,7 +17,7 @@ export type Skin = Linked & {
 };
 type Spell = { spellKey: string; name: string; abilityIconPath?: string };
 export type Data = Hero & Linked & { skins: Skin[]; spells: Spell[]; passive?: Spell };
-type Read = <T>(language: string, path: string) => Promise<T>;
+type Read = <T>(language: string, path: string, signal?: AbortSignal) => Promise<T>;
 type Text = { name: string; title?: string };
 type Profile = { details: Details; lines: Map<number, number[]>; skins: ReturnType<typeof indexDetails>['skins'] };
 type Table = {
@@ -81,20 +82,26 @@ export function indexDetails(data: Data, hero: Hero) {
   return { skins, spells };
 }
 
+// 可选资料不存在时保留原文。远端区间读取失败时不能把临时故障缓存成缺少译名。
+function optional(error: unknown) {
+  if (error instanceof Error && (error.name === 'AbortError' || 'error_code' in error)) throw error;
+  return undefined;
+}
+
 async function table(read: Read, language: string): Promise<Table> {
-  const heroes = unique(await read<Hero[]>(language, 'champion-summary'));
-  const maps = await read<MapName[]>(language, 'maps')
-    .then(unique)
-    .catch(() => new Map<number, MapName>());
-  const modes = new Map<number, string>();
   type Mode = { isDefault: boolean; gameModeName: string };
-  const groups = await read<Record<string, Mode[]>>(language, 'map-assets/map-assets').catch(() => ({}));
-  for (const [id, rows] of Object.entries(groups)) {
+  const [heroes, maps, groups] = await Promise.all([
+    read<Hero[]>(language, 'champion-summary').then(unique),
+    read<MapName[]>(language, 'maps').then(unique).catch(optional),
+    read<Record<string, Mode[]>>(language, 'map-assets/map-assets').catch(optional),
+  ]);
+  const modes = new Map<number, string>();
+  for (const [id, rows] of Object.entries(groups ?? {})) {
     if (!Array.isArray(rows)) continue;
     const choices = rows.filter((row) => row?.isDefault === true);
     if (choices.length === 1 && choices[0].gameModeName) modes.set(Number(id), choices[0].gameModeName);
   }
-  return { language, heroes, maps, modes };
+  return { language, heroes, maps: maps ?? new Map(), modes };
 }
 
 const locale = (language: string) => (language === 'default' ? 'en_US' : language);
@@ -102,7 +109,7 @@ const locale = (language: string) => (language === 'default' ? 'en_US' : languag
 /** 每次打开来源重建。只用本次安装中核实过的对应记录补译名，原始语言决定对象身份。 */
 export class Names {
   private translations = new Map<Language, Table>();
-  private profiles = new Map<number, Promise<Profile>>();
+  private profiles = new Map<number, Shared<Profile>>();
   private numbers = new Map<number, number[]>();
 
   private constructor(
@@ -111,18 +118,27 @@ export class Names {
   ) {}
 
   static async open(read: Read, language: string, available: (language: string) => boolean) {
-    const source = await table(read, language);
-    const names = new Names(read, source);
-    for (const lang of ['zh', 'en'] as const) {
-      const options = lang === 'zh' ? ['zh_CN'] : language.startsWith('en_') ? [language] : ['default', 'en_US'];
+    const primary = table(read, language).then((source) => new Names(read, source));
+    const translate = async (options: string[]) => {
       for (const option of options) {
         if (!available(option)) continue;
-        const other = option === language ? source : await table(read, option).catch(() => undefined);
-        if (!other || ![...source.heroes.values()].some((h) => h.id > 0 && names.translation(h, other))) continue;
-        names.translations.set(lang, other);
-        break;
+        const [names, extra] = await Promise.all([
+          primary,
+          option !== language ? table(read, option).catch(optional) : undefined,
+        ]);
+        const other = option === language ? names.source : extra;
+        if (!other || ![...names.source.heroes.values()].some((h) => h.id > 0 && names.translation(h, other)))
+          continue;
+        return other;
       }
-    }
+    };
+    const [names, zh, en] = await Promise.all([
+      primary,
+      translate(['zh_CN']),
+      translate(language.startsWith('en_') ? [language] : ['default', 'en_US']),
+    ]);
+    if (zh) names.translations.set('zh', zh);
+    if (en) names.translations.set('en', en);
     return names;
   }
 
@@ -148,10 +164,10 @@ export class Names {
   }
 
   // 跨对象定位只需序号。避免为全名单加载两套译名、技能及皮肤原画资料。
-  async skinNumbers(id: number) {
+  async skinNumbers(id: number, signal?: AbortSignal) {
     let numbers = this.numbers.get(id);
     if (!numbers) {
-      const data = await this.read<Data>(this.source.language, 'champions/' + id);
+      const data = await this.read<Data>(this.source.language, 'champions/' + id, signal);
       numbers = [...indexDetails(data, this.source.heroes.get(id)!).skins.keys()];
       this.numbers.set(id, numbers);
     }
@@ -199,9 +215,15 @@ export class Names {
     return entry;
   }
 
-  private async profile(hero: Hero): Promise<Profile> {
-    const load = async (t: Table) => indexDetails(await this.read<Data>(t.language, 'champions/' + hero.id), hero);
-    const main = await load(this.source);
+  private async profile(hero: Hero, signal: AbortSignal): Promise<Profile> {
+    const load = async (t: Table) =>
+      indexDetails(await this.read<Data>(t.language, 'champions/' + hero.id, signal), hero);
+    const primary = load(this.source);
+    const translations = [...this.translations].filter(([, table]) => this.translation(hero, table));
+    const [main, ...extras] = await Promise.all([
+      primary,
+      ...translations.map(([, table]) => (table === this.source ? primary : load(table).catch(optional))),
+    ] as const);
     const skins: Details['skins'] = [];
     const abilities: Record<string, string> = {};
     const ability_names: Localized<Record<string, string>> = {};
@@ -218,9 +240,8 @@ export class Names {
         lines.set(skin, row.skinLines.map((line) => line?.id).filter(Number.isInteger));
     }
     for (const [key, spell] of main.spells) abilities[key] = spell.name;
-    for (const [lang, table] of this.translations) {
-      if (!this.translation(hero, table)) continue;
-      const data = table === this.source ? main : await load(table).catch(() => undefined);
+    for (const [i, [lang]] of translations.entries()) {
+      const data = extras[i];
       if (!data) continue;
       const labels: Record<string, string> = {};
       for (const [key, spell] of data.spells) {
@@ -247,16 +268,8 @@ export class Names {
     return { details: { skins, abilities, ability_names }, lines, skins: main.skins };
   }
 
-  details(id: number) {
-    let profile = this.profiles.get(id);
-    if (!profile) {
-      profile = this.profile(this.source.heroes.get(id)!).catch((error) => {
-        this.profiles.delete(id);
-        throw error;
-      });
-      this.profiles.set(id, profile);
-    }
-    return profile;
+  details(id: number, signal?: AbortSignal) {
+    return cached(this.profiles, id, signal, (shared) => this.profile(this.source.heroes.get(id)!, shared));
   }
 
   private async series(table: Table, ids: number[]) {

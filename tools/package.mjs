@@ -9,7 +9,7 @@ import { createBackend } from '../dist/backend.js';
 
 const repository = 'Virace/lol-audio-unpack-web';
 const version = project.version;
-const api = { major: 1, minor: 1 };
+const api = { major: 1, minor: 2 };
 const prefix = 'lol-audio-unpack-web-' + version;
 const sha256 = (data) => hash('sha256', data);
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
@@ -42,7 +42,13 @@ function collect(dir) {
 }
 collect('dist');
 assert(entries['dist/NOTICE.txt'] && entries['dist/backend.js']);
-assert(files.some((f) => f.path.endsWith('.wasm')) && files.some((f) => f.path.includes('stream-worker-')));
+for (const worker of ['reader-worker', 'stream-worker']) {
+  assert(
+    files.some(({ path }) => path.startsWith('dist/assets/' + worker + '-') && path.endsWith('.js')),
+    worker,
+  );
+}
+assert(files.some((f) => f.path.endsWith('.wasm')));
 const zip = zipSync(entries, { level: 9, mtime: new Date(2000, 0, 1), os: 3, attrs: 0o100644 << 16 });
 const restored = unzipSync(zip);
 for (const file of files) assert.equal(sha256(restored[file.path]), file.sha256);
@@ -64,7 +70,10 @@ if (source) {
       signal: new AbortController().signal,
     });
     assert.deepEqual(info.api, api);
-    assert(info.capabilities.riotCdn && typeof provider.inspectManifest === 'function');
+    const cdn = info.capabilities.riotCdn;
+    assert(Array.isArray(cdn?.manifests) && typeof provider.inspectManifest === 'function');
+    // 工作台只有在握手带有成对候选时才会读取在线选版表。
+    assert(Array.isArray(cdn.pairs) && cdn.pairs.length > 0);
     assert.equal(info.backend.version, version);
     assert.equal(info.resources.revision, resources.revision);
   } finally {

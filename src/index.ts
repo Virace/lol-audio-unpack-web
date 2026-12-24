@@ -61,7 +61,8 @@ export function createBackend(resources: Resources): Backend {
   let choice: { ref: string; files: Files } | undefined;
   let picked: typeof choice;
   let catalog: Catalog | undefined;
-  const manifests = new Manifests(() => catalog?.source.source_ref);
+  let opening: { ref: string; controller: AbortController } | undefined;
+  const manifests = new Manifests((ref) => ref === catalog?.source.source_ref || ref === opening?.ref);
   let closed = false;
   let generation = 0;
   let current: PreviewSession | undefined;
@@ -192,11 +193,11 @@ export function createBackend(resources: Resources): Backend {
     async describe(ctx) {
       check(ctx);
       return {
-        api: { major: 1, minor: 1 },
+        api: { major: 1, minor: 2 },
         backend: { name: 'LAU WASM', version },
         resources: { format: bundle.format, revision: bundle.revision },
         capabilities: {
-          riotCdn: { manifests: structuredClone(candidates) },
+          riotCdn: structuredClone(candidates),
           sources: ['game'],
           targets: ['champion', 'map', 'item'],
           selection: 'session',
@@ -240,6 +241,7 @@ export function createBackend(resources: Resources): Backend {
     },
     async chooseSource(input, ctx) {
       check(ctx);
+      opening?.controller.abort();
       const before = ++generation;
       let root: unknown;
       try {
@@ -263,6 +265,7 @@ export function createBackend(resources: Resources): Backend {
     },
     async open(input, ctx) {
       check(ctx);
+      opening?.controller.abort();
       const before = ++generation;
       if (
         !input ||
@@ -277,16 +280,24 @@ export function createBackend(resources: Resources): Backend {
       const directory = picked?.ref === ref ? picked : choice?.ref === ref ? choice : undefined;
       if (cdn && directory) throw failure('invalid', ctx.language);
       const remote = cdn ? manifests.get(ref, ctx.language) : undefined;
-      if (remote && (!locale || !remote.choice.locales.includes(locale))) throw failure('invalid', ctx.language);
+      if (remote && (!locale || !remote.choice.locales.includes(locale)))
+        throw failure('invalid', ctx.language, 'GAME');
       const files = remote?.files ?? directory?.files;
       if (!files) throw new Error('请选择游戏目录。');
-      const next = new Catalog(await createTools(ctx.signal as AbortSignal), files);
+      const controller = new AbortController();
+      opening = { ref, controller };
+      const signal = AbortSignal.any([ctx.signal as AbortSignal, controller.signal]);
+      let next: Catalog | undefined;
+      const cancel = () => next?.close();
+      signal.addEventListener('abort', cancel, { once: true });
       try {
         const verify = () => {
+          signal.throwIfAborted();
           check(ctx);
           if (before !== generation) throw new DOMException('来源已变化。', 'AbortError');
           if (cdn) manifests.get(ref, ctx.language);
         };
+        next = new Catalog(await createTools(signal), files);
         verify();
         const opened = await next.connect(ref, locale, bundle.labels.classic_rift.zh, verify);
         verify();
@@ -297,8 +308,17 @@ export function createBackend(resources: Resources): Backend {
         catalog = next;
         return opened;
       } catch (error) {
-        next.close();
+        next?.close();
+        signal.throwIfAborted();
+        if (remote && next && remote.choice.lcu && (error as { error_code?: string })?.error_code !== 'expired') {
+          const code =
+            (error as { error_code?: string })?.error_code === 'unavailable' ? 'unavailable' : 'invalid';
+          throw failure(code, ctx.language, 'LCU');
+        }
         throw error;
+      } finally {
+        signal.removeEventListener('abort', cancel);
+        if (opening?.controller === controller) opening = undefined;
       }
     },
     async details(scope, ctx) {
@@ -427,13 +447,13 @@ export function createBackend(resources: Resources): Backend {
       },
       async portrait(scope, ctx) {
         const { client, verify } = request(scope, ctx);
-        const image = await portrait(client, scope);
+        const image = await portrait(client, scope, verify.signal);
         verify();
         return image;
       },
       async cover(scope, ctx) {
         const { client, verify } = request(scope, ctx);
-        const image = await cover(client, scope);
+        const image = await cover(client, scope, verify.signal);
         verify();
         return image;
       },
@@ -549,6 +569,7 @@ export function createBackend(resources: Resources): Backend {
     },
     close() {
       closed = true;
+      opening?.controller.abort();
       reset();
       choice = undefined;
       picked = undefined;

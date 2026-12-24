@@ -1,7 +1,7 @@
 import ReaderWorker from './reader-worker.ts?worker';
-import type { Command, Index, Open, Read, Reply } from './reader-worker';
-import { failure } from './transport';
-import { GameFiles } from '../game/files';
+import type { Command, Index, Open, Prefetch, Read, Reply } from './reader-worker';
+import { failure, type Role } from './transport';
+import { GameFiles, plugin } from '../game/files';
 
 type Pending = (reply?: Reply) => void;
 
@@ -11,27 +11,31 @@ export class Reader {
   private next = 0;
   closed = false;
 
-  constructor() {
+  constructor(readonly role: Role) {
     this.worker.onmessage = ({ data }: MessageEvent<Reply>) => this.calls.get(data.id)?.(data);
     this.worker.onerror = this.worker.onmessageerror = () => this.close();
   }
 
-  open(open: Open, signal: AbortSignal) {
-    return this.call<Index>({ id: ++this.next, open }, signal, [open.raw.buffer]);
+  open(open: Omit<Open, 'role'>, signal: AbortSignal) {
+    return this.call<Index>({ id: ++this.next, open: { ...open, role: this.role } }, signal, [open.raw.buffer]);
   }
 
   read(read: Read, signal?: AbortSignal) {
     return this.call<Uint8Array<ArrayBuffer>>({ id: ++this.next, read }, signal);
   }
 
-  private call<T extends Index | Uint8Array>(
+  prefetch(read: Prefetch, signal: AbortSignal) {
+    return this.call<void>({ id: ++this.next, read }, signal);
+  }
+
+  private call<T extends Index | Uint8Array | void>(
     command: Command,
     signal?: AbortSignal,
     transfer: Transferable[] = [],
   ) {
     return new Promise<T>((resolve, reject) => {
       signal?.throwIfAborted();
-      if (this.closed) throw failure('expired');
+      if (this.closed) throw failure('expired', 'zh', this.role);
       const { id } = command;
       const cancel = () => {
         this.calls.delete(id);
@@ -43,7 +47,7 @@ export class Reader {
       const finish: Pending = (reply) => {
         signal?.removeEventListener('abort', cancel);
         this.calls.delete(id);
-        if (!reply || 'error' in reply) reject(failure(reply?.error ?? 'unavailable'));
+        if (!reply || 'error' in reply) reject(failure(reply?.error ?? 'unavailable', 'zh', this.role));
         else resolve(reply.value as T);
       };
       this.calls.set(id, finish);
@@ -63,33 +67,46 @@ export class Reader {
   }
 }
 
-/** GAME 的根就是本机目录中的 Game。对外保留相同位置名，区间读取传回清单中的原名。 */
-export class ManifestFiles extends GameFiles<{ name: string; size: bigint }> {
+export type Source = { reader: Reader; index: Index };
+
+/** 只拼接逻辑目录。每个文件都由登记它的清单按原名读取，两个角色不能互相补位。 */
+export class ManifestFiles extends GameFiles<{ reader: Reader; name: string; size: bigint }> {
   override readonly remote = true;
 
   constructor(
-    readonly reader: Reader,
-    private index: Index,
+    readonly game: Source,
+    readonly lcu?: Source,
   ) {
     super();
-    this.rootName = 'Riot CDN · ' + index.manifest_id;
-    for (const file of index.archives) this.register('Game/' + file.name, file);
+    this.rootName = 'Riot CDN · ' + game.index.manifest_id;
+    for (const file of game.index.archives) this.register('Game/' + file.name, { reader: game.reader, ...file });
+    if (lcu) {
+      this.rootName += ' + ' + lcu.index.manifest_id;
+      this.assets = plugin;
+      for (const file of lcu.index.archives) this.register(file.name, { reader: lcu.reader, ...file });
+    }
+  }
+
+  get closed() {
+    return this.game.reader.closed || !!this.lcu?.reader.closed;
   }
 
   async versions() {
-    return { ...this.index.builds };
+    return { ...this.game.index.builds };
   }
 
   async open(path: string) {
-    if (this.reader.closed) throw failure('expired');
+    if (this.closed) throw failure('expired');
     const item = this.lookup(path);
-    const { size, name } = item.file;
+    const { size, name, reader } = item.file;
     return {
       path: item.path,
       file: {
         size,
         readAt: (offset: bigint, length: number, signal?: AbortSignal) =>
-          this.reader.read({ path: name, offset, length }, signal),
+          reader.read({ path: name, offset, length }, signal),
+        prefetch: (ranges: Prefetch['ranges'], signal: AbortSignal) =>
+          reader.prefetch({ path: name, ranges }, signal),
       },
     };
   }

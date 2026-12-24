@@ -35,17 +35,20 @@ export class Catalog {
         .list(dir)
         .filter((name) => name.toLowerCase().startsWith(locale.toLowerCase() + '-assets'))
         .map((name) => dir + '/' + name);
-      group = Archives.open(this.files, paths, this.tools);
+      group = Archives.open(this.files, paths, this.tools, this.lifetime.signal).catch((error) => {
+        this.assets.delete(locale);
+        throw error;
+      });
       this.assets.set(locale, group);
     }
     return group;
   }
 
-  async metadata<T>(locale: string, path: string): Promise<T> {
+  async metadata<T>(locale: string, path: string, signal?: AbortSignal): Promise<T> {
     const group = await this.packages(locale);
-    const { wad, entry } = group.unique(assetsRoot + locale + '/v1/' + path + '.json');
-    if (entry.size > 16 * 1024 ** 2) throw new Error('资料过大 · ' + path);
-    return JSON.parse(new TextDecoder().decode(await wad.readEntry(entry)));
+    const hit = group.unique(assetsRoot + locale + '/v1/' + path + '.json');
+    if (hit.entry.size > 16 * 1024 ** 2) throw new Error('资料过大 · ' + path);
+    return JSON.parse(new TextDecoder().decode(await group.asset(hit, signal)));
   }
 
   async connect(ref: string, preferred: string | undefined, classic: string, check?: () => void) {
@@ -53,6 +56,9 @@ export class Catalog {
     const locales = this.files.locales();
     if (preferred && !locales.includes(preferred)) throw new Error('客户端未安装指定的音频语言。');
     const locale = preferred || (locales.includes('zh_CN') ? 'zh_CN' : locales[0]);
+    const playable = (alias: string) =>
+      this.files.has(champs + '/' + alias + '.wad.client') &&
+      (!this.files.remote || this.files.has(champs + '/' + alias + '.' + locale + '.wad.client'));
     const available = (language: string) => this.files.has(this.files.assets + '/' + language + '-assets.wad');
     const metadata = available(locale) ? locale : 'default';
     if (available(metadata)) {
@@ -64,38 +70,38 @@ export class Catalog {
     if (this.names) {
       for (const hero of this.names.source.heroes.values()) {
         const { id, alias } = hero;
-        if (id <= 0 || !/^[a-z0-9]+$/i.test(alias) || !this.files.has(champs + '/' + alias + '.wad.client'))
-          continue;
+        if (id <= 0 || !/^[a-z0-9]+$/i.test(alias) || !playable(alias)) continue;
         if (this.targets.has(alias)) throw new Error('重复的英雄标识 · ' + alias);
         this.targets.set(alias, { id, alias });
         const entry = this.names.champion(hero);
         this.heroes.set(alias, entry);
         entries.push(entry);
       }
-      // 经典英雄可能使用完全不同的普通别名。名单、详情和普通根包都核实后才显示入口。
-      for (const hero of this.names.source.heroes.values()) {
-        const { id, alias } = hero;
-        if (id <= 0 || !/^jade_[a-z0-9]+$/i.test(alias) || !this.heroes.size) continue;
-        check?.();
-        const prime = await this.names.prime(hero).catch(() => undefined);
-        if (!prime || this.heroes.get(prime.alias)?.number !== prime.id) continue;
-        if (this.targets.has(alias)) throw new Error('重复的英雄标识 · ' + alias);
-        this.targets.set(alias, { id, alias, prime: { alias: prime.alias, id: prime.id } });
-        const entry = this.names.champion(hero);
-        entries.push({
-          ...entry,
-          name: entry.name + ' · 经典',
-          special: classic,
-          prime_id: prime.id,
-          prime_alias: prime.alias,
-        });
+      // 名单没有经典英雄的主款关系。CDN 首屏不逐个下载英雄详情，也不从别名猜关联。
+      if (!this.files.remote) {
+        for (const hero of this.names.source.heroes.values()) {
+          const { id, alias } = hero;
+          if (id <= 0 || !/^jade_[a-z0-9]+$/i.test(alias) || !this.heroes.size) continue;
+          check?.();
+          const prime = await this.names.prime(hero).catch(() => undefined);
+          if (!prime || this.heroes.get(prime.alias)?.number !== prime.id) continue;
+          if (this.targets.has(alias)) throw new Error('重复的英雄标识 · ' + alias);
+          this.targets.set(alias, { id, alias, prime: { alias: prime.alias, id: prime.id } });
+          const entry = this.names.champion(hero);
+          entries.push({
+            ...entry,
+            name: entry.name + ' · 经典',
+            special: classic,
+            prime_id: prime.id,
+            prime_alias: prime.alias,
+          });
+        }
       }
     } else {
       // 缺少资料包时只用根包定位英雄，不把文件名当作已核实的互动对象名单。
       for (const file of this.files.list(champs)) {
         const alias = /^([a-z0-9]+)\.wad\.client$/i.exec(file)?.[1];
-        if (!alias || (this.files.remote && !this.files.has(champs + '/' + alias + '.' + locale + '.wad.client')))
-          continue;
+        if (!alias || !playable(alias)) continue;
         this.targets.set(alias, { alias });
         entries.push({ group: 'champion', id: alias, name: alias });
       }
@@ -185,12 +191,12 @@ export class Catalog {
 
   async details(target: Target, signal?: AbortSignal): Promise<Details> {
     if (target.map) return { skins: [], abilities: {} };
+    if (this.names && target.id) return (await this.names.details(target.id, signal)).details;
     if (this.files.remote) {
       const ids = await this.numbers(target, signal);
       return { skins: ids.map((skin) => ({ skin, name: skin ? '皮肤 ' + skin : '原皮肤' })), abilities: {} };
     }
-    if (!this.names || !target.id) return { skins: [{ skin: 0, name: '原皮肤' }], abilities: {} };
-    return (await this.names.details(target.id)).details;
+    return { skins: [{ skin: 0, name: '原皮肤' }], abilities: {} };
   }
 
   nameLanguage(lang: Language) {
@@ -198,9 +204,9 @@ export class Catalog {
   }
 
   async skinNumbers(target: Target, signal?: AbortSignal) {
+    if (this.names && target.id) return this.names.skinNumbers(target.id, signal);
     if (this.files.remote) return this.numbers(target, signal);
-    if (!this.names || !target.id) throw new Error('缺少完整的皮肤名单。');
-    return this.names.skinNumbers(target.id);
+    throw new Error('缺少完整的皮肤名单。');
   }
 
   async linkedSkins(target: Target) {
@@ -263,10 +269,11 @@ export class Catalog {
       const prefix = assetsRoot + locale + '/v1/' + folder + '/';
       for (const asset_id of target.prime ? [id, target.prime.id] : [id]) {
         const path = prefix + asset_id + '.ogg';
-        const hits = groups.flatMap((group) => group.find(path));
+        const hits = groups.flatMap((group) => group.find(path).map((hit) => ({ group, hit })));
         if (hits.length > 1) throw new Error('大厅原件有多个来源 · ' + path);
-        if (!hits[0]?.entry.size) continue;
-        const { name, wad, entry } = hits[0];
+        if (!hits[0]?.hit.entry.size) continue;
+        const { group, hit } = hits[0];
+        const { name, entry } = hit;
         const track: RawTrack = {
           id,
           asset_id,
@@ -276,7 +283,9 @@ export class Catalog {
           type: lobby === 'sfx' ? 'SFX' : 'VO',
           lobby,
         };
-        return [{ track, verify: () => this.verify(name), read: () => wad.readEntry(entry) }];
+        return [
+          { track, verify: () => this.verify(name), read: (signal?: AbortSignal) => group.asset(hit, signal) },
+        ];
       }
       warnings.push('未找到大厅音频 · ' + prefix + id + '.ogg');
       return [];
@@ -284,6 +293,7 @@ export class Catalog {
   }
 
   close() {
+    if (this.closed) return;
     this.closed = true;
     this.lifetime.abort();
     for (const group of this.assets.values())
