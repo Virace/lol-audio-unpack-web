@@ -35,7 +35,13 @@ function mergeEvents(groups: { skins: number[]; rows: RawEvent[] }[]) {
   return [...merged.values()];
 }
 
+function unavailable(error: unknown): error is Error {
+  return error instanceof Error && 'error_code' in error && error.error_code === 'unavailable';
+}
+
 export class Listing {
+  // 只在部分交付重开已签发的目录时使用。普通浏览不能签发残缺的新凭据。
+  private failed?: Map<string, Error>;
   private clips = new Map<string, Clip>();
   private banks?: Banks;
   private graphs: EventGraph[] = [];
@@ -51,8 +57,15 @@ export class Listing {
     this.directory.tracks.push(clip.track);
   }
 
-  static async open(catalog: Catalog, target: Target, scope: TrackScope, check: Check, joint = false) {
+  static async open(
+    catalog: Catalog,
+    target: Target,
+    scope: TrackScope,
+    check: Check,
+    mode: 'browse' | 'joint' | 'partial' = 'browse',
+  ) {
     const listing = new Listing();
+    if (mode === 'partial') listing.failed = new Map();
     try {
       if (scope.lobby) {
         for (const clip of await catalog.lobby(target, listing.directory.warnings!)) listing.add(clip);
@@ -65,7 +78,7 @@ export class Listing {
         }
         check();
         listing.banks = new Banks(catalog, await catalog.archives(target, check.signal), check);
-        await listing.browse(listing.banks, target, ids, scope.category, joint);
+        await listing.browse(listing.banks, target, ids, scope.category, mode !== 'browse');
       }
       check();
       return listing;
@@ -77,6 +90,25 @@ export class Listing {
 
   static async compare(a: Listing, b: Listing, check: () => void) {
     await groupAudio([...a.clips.values(), ...b.clips.values()], a.directory.warnings!, check);
+  }
+
+  private isolate(banks: Banks, groups: Group[], path: string, error: unknown) {
+    if (!this.failed || !unavailable(error)) return false;
+    banks.check();
+    // 事件库决定关联名称。缺失 WPK 还可能使同组 BNK 的预加载片段无法核实。
+    // 只阻止依赖失败条目的位置，避免跨声明污染其他类别或英雄。
+    const related = pathsOf(groups.flatMap((g) => g.units.filter((u) => u.bankPath.includes(path))));
+    for (const entry of related) {
+      if (!mediaPath(entry)) continue;
+      if (
+        entry !== path &&
+        !eventBank.test(path) &&
+        !(/\.wpk$/i.test(path) && /\.bnk$/i.test(entry) && kind(path) === kind(entry))
+      )
+        continue;
+      for (const hit of banks.files.find(entry)) this.failed.set(hit.name + '/' + entry, error);
+    }
+    return true;
   }
 
   private async browse(banks: Banks, target: Target, ids: number[], category: string | undefined, joint: boolean) {
@@ -101,10 +133,16 @@ export class Listing {
       }
     }
 
-    await files.prefetch(
-      [...paths.keys()].filter((path) => mediaPath(path) || eventBank.test(path)),
-      'headers',
-    );
+    try {
+      await files.prefetch(
+        [...paths.keys()].filter((path) => mediaPath(path) || eventBank.test(path)),
+        'headers',
+      );
+    } catch (error) {
+      check();
+      // 预取合并了多份容器。逐条读取时再定位依赖，Worker 不再重取本批已失败的分片。
+      if (!this.failed || !unavailable(error)) throw error;
+    }
     for (const [path, numbers] of paths) {
       check();
       if (!mediaPath(path)) continue;
@@ -118,6 +156,7 @@ export class Listing {
         try {
           part = await banks.open(hit);
         } catch (err) {
+          if (this.isolate(banks, groups, path, err)) continue;
           checkRead(check, err);
           warnings.push(source + ' · ' + (err as Error).message);
           continue;
@@ -162,8 +201,21 @@ export class Listing {
       }
       if (!candidates.size) continue;
       check();
-      const result = await catalog.tools.media.matchWem(id, await clip.read(), candidates);
-      if (result.matches.length) clip.track.fragment = true;
+      if (this.failed?.has(source)) continue;
+      try {
+        const result = await catalog.tools.media.matchWem(id, await clip.read(), candidates);
+        if (result.matches.length) clip.track.fragment = true;
+      } catch (error) {
+        check();
+        if (
+          !this.failed ||
+          !(error instanceof Error) ||
+          error.name === 'AbortError' ||
+          ('error_code' in error && error.error_code === 'expired')
+        )
+          throw error;
+        this.failed.set(key(id, source), error);
+      }
     }
     if (target.prime && !joint) {
       try {
@@ -221,6 +273,7 @@ export class Listing {
           prefetch.set(mediaId, refs);
         }
       } catch (err) {
+        if (this.isolate(banks, [group], path, err)) continue;
         checkRead(banks.check, err);
         this.directory.warnings!.push(path + ' · ' + (err as Error).message);
       }
@@ -266,7 +319,10 @@ export class Listing {
   }
 
   locate(item: Position) {
-    const clip = this.clips.get(key(item.id, item.source));
+    const position = key(item.id, item.source);
+    const failure = this.failed?.get(position) ?? this.failed?.get(item.source);
+    if (failure) throw failure;
+    const clip = this.clips.get(position);
     if (
       !clip ||
       clip.track.issue ||
@@ -298,5 +354,6 @@ export class Listing {
     this.banks = undefined;
     this.byPosition = undefined;
     this.clips.clear();
+    this.failed?.clear();
   }
 }

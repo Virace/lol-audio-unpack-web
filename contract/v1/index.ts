@@ -15,9 +15,11 @@ import type {
   TrackScope,
 } from './operations';
 import type { PreviewCapabilities, PreviewInput, PreviewSession } from './playback';
+import type { DeliveryFailure, DeliveryProgress, DeliveryReport } from './delivery';
 
 export type * from './operations';
 export type * from './playback';
+export type * from './delivery';
 
 export type Language = 'zh' | 'en';
 export interface Cancellation {
@@ -31,6 +33,8 @@ export interface CallContext {
   language: Language;
   request_id: string;
   signal: Cancellation;
+  /** 1.3，delivery.progress。仅当前预览或下载有效，不随业务参数跨线程传送。 */
+  onProgress?: (event: DeliveryProgress) => void;
 }
 
 export type Feature =
@@ -82,6 +86,9 @@ export interface Capabilities {
     multiple?: boolean;
     /** 支持整批预览、命名、独有筛选和 ZIP 下载。 */
     zip?: boolean;
+    /** 1.3，独立协商，均依赖 zip。 */
+    progress?: boolean;
+    partialZip?: boolean;
   };
   features?: Feature[];
 }
@@ -149,13 +156,22 @@ export type DirectDelivery = {
   unique_only?: boolean;
   filename?: string;
   zip?: boolean;
+  /** 1.3，仅 download 且 delivery.partialZip 时，预览与提交同时显式请求部分交付。 */
+  allowPartial?: boolean;
   submission: string;
 };
 export type DirectPreview = Omit<DirectDelivery, 'submission'>;
-export type DeliveryPreview = { files: Filename[]; archive?: string; skipped: number };
+export type DeliveryPreview = {
+  files: Filename[];
+  archive?: string;
+  skipped: number;
+  /** 可隔离的规划失败。交付结果另给最终全集。 */
+  failures?: DeliveryFailure[];
+};
 export type DeliveryInput = DirectDelivery | { target: 'task'; task: StartQuery };
 export type DeliveryResult =
-  | { status: 'download_started'; count: number }
+  | { status: 'download_started'; count: number; outcome?: undefined }
+  | DeliveryReport
   | {
       status: 'written';
       count: number;

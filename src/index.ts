@@ -3,7 +3,6 @@ import type {
   Backend,
   CallContext,
   ChooseInput,
-  DirectPreview,
   Position,
   Probe,
   RawTrack,
@@ -26,6 +25,8 @@ import { failure } from './cdn/transport';
 import { Listing } from './game/listing';
 import { Selection, scopeKey } from './game/selection';
 import { download, invalid, InvalidDownload, prepare, samples, type Options } from './delivery/download';
+import { Feedback } from './delivery/feedback';
+import { result } from './delivery/report';
 import { preview } from './audio/preview';
 
 type Picker = (options: { mode: 'read' }) => Promise<FileSystemDirectoryHandle>;
@@ -190,14 +191,18 @@ export function createBackend(resources: Resources): Backend {
     const options = structuredClone(input);
     const error = invalid(options);
     if (error) throw Object.assign(new Error(error.error ?? '导出选项无效。'), error);
-    return prepare(job(ctx), options);
+    const task = job(ctx);
+    const feedback = new Feedback(ctx, task.check);
+    const plan = await prepare(task, options, feedback);
+    task.check();
+    return plan;
   }
 
   return {
     async describe(ctx) {
       check(ctx);
       return {
-        api: { major: 1, minor: 2 },
+        api: { major: 1, minor: 3 },
         backend: { name: 'LAU WASM', version },
         resources: { format: bundle.format, revision: bundle.revision },
         capabilities: {
@@ -230,6 +235,8 @@ export function createBackend(resources: Resources): Backend {
             samples: [...samples],
             multiple: true,
             zip: true,
+            progress: true,
+            partialZip: true,
           },
         },
       };
@@ -422,10 +429,10 @@ export function createBackend(resources: Resources): Backend {
           a.verify();
           b.verify();
         });
-        const left = await Listing.open(client, ordinary, first, checkBoth, true);
+        const left = await Listing.open(client, ordinary, first, checkBoth, 'joint');
         let right: Listing | undefined;
         try {
-          right = await Listing.open(client, classic, second, checkBoth, true);
+          right = await Listing.open(client, classic, second, checkBoth, 'joint');
           const events = await left.loadEvents(client, ordinary);
           checkBoth();
           const other = await right.loadEvents(client, classic);
@@ -560,23 +567,26 @@ export function createBackend(resources: Resources): Backend {
       check(ctx);
       if (input.target !== 'download') return { status: 'unsupported' };
       if (!input.submission || submitted.has(input.submission)) return { status: 'expired' };
-      const options: DirectPreview = structuredClone(input);
+      const options: Options = structuredClone(input);
       options.naming_language ??= ctx.language;
       const error = invalid(options);
       if (error) return error;
       const task = job(ctx);
+      const feedback = new Feedback(ctx, task.check);
       submitted.add(input.submission);
       let plan;
       try {
-        plan = await prepare(task, options, true);
+        plan = await prepare(task, options, feedback, true);
       } catch (error) {
         task.check();
         if (error instanceof InvalidDownload) return { status: 'invalid', error: error.message };
         throw error;
       }
       task.check();
+      const { files, failures = [], skipped } = plan;
+      if (plan.content) download(plan);
+      if (options.allowPartial) return result(files.length, failures, skipped, plan.report);
       if (!plan.content) return { status: 'invalid', error: '当前选择没有可导出的文件。' };
-      download(plan);
       return { status: 'download_started', count: 1 };
     },
     close() {

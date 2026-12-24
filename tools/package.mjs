@@ -9,7 +9,7 @@ import { createBackend } from '../dist/backend.js';
 
 const repository = 'Virace/lol-audio-unpack-web';
 const version = project.version;
-const api = { major: 1, minor: 2 };
+const api = { major: 1, minor: 3 };
 const prefix = 'lol-audio-unpack-web-' + version;
 const sha256 = (data) => hash('sha256', data);
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
@@ -74,6 +74,8 @@ if (source) {
     assert(Array.isArray(cdn?.manifests) && typeof provider.inspectManifest === 'function');
     // 工作台只有在握手带有成对候选时才会读取在线选版表。
     assert(Array.isArray(cdn.pairs) && cdn.pairs.length > 0);
+    const delivery = info.capabilities.delivery;
+    assert(delivery?.zip && delivery.progress && delivery.partialZip);
     assert.equal(info.backend.version, version);
     assert.equal(info.resources.revision, resources.revision);
   } finally {
