@@ -6,9 +6,9 @@ export type Sample = Omit<ReadTrace, 'request_id' | 'outcome'> & {
   outcome: ReadTrace['outcome'] | 'receiving' | 'processing';
   storage?: ReadProgress['storage'];
 };
-type Notify = (sample: Sample) => void;
+type Notify = (sample: Sample, traceOnly?: boolean) => void;
 type Priority = boolean | 'portrait';
-type Listener = { background: Priority; notify?: Notify };
+type Listener = { background: Priority; notify?: Notify; group?: ReadGroup };
 const listeners = new WeakMap<Cancellation, Listener>();
 const reasons = new WeakMap<object, 'source' | 'closed'>();
 export const listener = (signal?: Cancellation) => (signal ? listeners.get(signal) : undefined);
@@ -55,7 +55,7 @@ function feedback({ request_id, onReadProgress, onReadTrace, signal }: CallConte
     if (!signal.aborted) send(onReadProgress, { request_id, sequence: ++sequence, received_bytes, ...fields });
   }
   progress({ phase: 'waiting' });
-  return (sample) => {
+  return (sample, traceOnly) => {
     const { execution_id, role, attempt, storage, outcome, received_bytes: bytes, ...detail } = sample;
     // 预取后数百个逻辑条目可能都命中同一缓存。一次调用中每个角色、每一层只提示一次。
     if (outcome === 'cached' || storage) {
@@ -77,6 +77,7 @@ function feedback({ request_id, onReadProgress, onReadTrace, signal }: CallConte
     if (outcome !== 'receiving' && outcome !== 'processing' && (outcome !== 'started' || previous === undefined)) {
       send(onReadTrace, { request_id, execution_id, role, attempt, outcome, received_bytes: bytes, ...detail });
     }
+    if (traceOnly) return;
     if (outcome === 'receiving') {
       const now = performance.now();
       if (bytes === previous || (previous && now - lastBody < 100)) return;
@@ -127,10 +128,12 @@ export function cacheNotice(
 export class ReadGroup {
   private subscribers = new Map<Listener, number>();
   private active = new Map<string, Sample>();
+  private workers = new Set<WorkerReads>();
 
   constructor(signal: AbortSignal) {
     const group = this;
     listeners.set(signal, {
+      group,
       get background() {
         if (!group.subscribers.size) return false;
         let priority: Priority = 'portrait';
@@ -149,21 +152,109 @@ export class ReadGroup {
     });
   }
 
+  follow(worker: WorkerReads, active: boolean) {
+    if (active) this.workers.add(worker);
+    else this.workers.delete(worker);
+    return this.subscribers.keys();
+  }
+
   subscribe(signal?: Cancellation) {
     const sub = listener(signal);
     if (!sub) return;
     const count = this.subscribers.get(sub) ?? 0;
     this.subscribers.set(sub, count + 1);
-    if (!count) for (const sample of this.active.values()) sub.notify?.({ ...sample, outcome: 'started' });
+    if (!count) {
+      for (const worker of this.workers) worker.join(sub);
+      for (const sample of this.active.values()) sub.notify?.({ ...sample, outcome: 'started' });
+    }
     return () => {
       const remaining = this.subscribers.get(sub)! - 1;
       if (remaining) this.subscribers.set(sub, remaining);
       else {
         this.subscribers.delete(sub);
+        for (const worker of this.workers) worker.leave(sub, signal);
         if (signal?.aborted)
           for (const sample of this.active.values())
             sub.notify?.({ ...sample, outcome: 'cancelled', reason: stoppedBy(signal) });
       }
     };
+  }
+}
+
+/** 每次派往 Worker 的调用都跟随实际订阅链。取消时业务立即退出，诊断单独收完已排队的响应。 */
+export class WorkerReads {
+  private active = new Map<string, Sample>();
+  private subscribers = new Map<Listener, number>();
+  private retiring = new Map<Listener, { until: number; reason: Sample['reason'] }>();
+  private sequence = 0;
+  private waiting = false;
+
+  constructor(
+    signal: AbortSignal | undefined,
+    private sync: (until: number) => void,
+  ) {
+    const owner = listener(signal);
+    if (owner) this.join(owner);
+  }
+
+  join(sub: Listener) {
+    const count = this.subscribers.get(sub) ?? 0;
+    this.subscribers.set(sub, count + 1);
+    if (count) return;
+    this.retiring.delete(sub);
+    if (sub.group) {
+      for (const child of sub.group.follow(this, true)) this.join(child);
+    } else {
+      for (const sample of this.active.values()) sub.notify?.({ ...sample, outcome: 'started' });
+    }
+  }
+
+  leave(sub: Listener, signal?: Cancellation) {
+    const count = this.subscribers.get(sub);
+    if (!count) return;
+    if (count > 1) {
+      this.subscribers.set(sub, count - 1);
+      return;
+    }
+    this.subscribers.delete(sub);
+    if (sub.group) {
+      for (const child of sub.group.follow(this, false)) this.leave(child, signal);
+    } else if (signal?.aborted && sub.notify) {
+      // 如果底层读取仍由他人继续，用同一个 Worker 的回执划分退出前后的消息。
+      // 最后一人退出会同步取消命令，届时直接等这次调用的终态。
+      this.retiring.set(sub, { until: ++this.sequence, reason: stoppedBy(signal) });
+      if (this.retiring.size > 64) this.synced(this.sequence - 64);
+      if (this.waiting) return;
+      this.waiting = true;
+      queueMicrotask(() => {
+        this.waiting = false;
+        if (this.retiring.size) this.sync(this.sequence);
+      });
+    }
+  }
+
+  record(sample: Sample, traceOnly: boolean) {
+    if (ongoing(sample)) this.active.set(sample.execution_id, sample);
+    else this.active.delete(sample.execution_id);
+    for (const sub of this.subscribers.keys()) if (!sub.group) sub.notify?.(sample, traceOnly);
+    if (sample.outcome !== 'cached') for (const sub of this.retiring.keys()) sub.notify?.(sample, true);
+  }
+
+  synced(until: number) {
+    for (const [sub, pending] of this.retiring) {
+      if (pending.until > until) continue;
+      this.retiring.delete(sub);
+      for (const sample of this.active.values())
+        sub.notify?.({ ...sample, outcome: 'cancelled', reason: pending.reason }, true);
+    }
+  }
+
+  finish(reason: Sample['reason']) {
+    this.synced(this.sequence);
+    for (const sample of this.active.values()) this.record({ ...sample, outcome: 'cancelled', reason }, true);
+    for (const sub of this.subscribers.keys()) sub.group?.follow(this, false);
+    this.subscribers.clear();
+    this.retiring.clear();
+    this.active.clear();
   }
 }

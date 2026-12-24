@@ -2,7 +2,7 @@ import ReaderWorker from './reader-worker.ts?worker';
 import type { Command, Index, Open, Prefetch, Read, Reply } from './reader-worker';
 import { failure, type Role } from './transport';
 import { smallPortrait } from './storage';
-import { listener, ongoing, stoppedBy, type Sample } from './feedback';
+import { listener, stoppedBy, WorkerReads, type Sample } from './feedback';
 import { GameFiles, plugin } from '../game/files';
 import { batchOf } from '../reads';
 
@@ -11,6 +11,7 @@ type Pending = (reply?: Reply) => void;
 export class Reader {
   private worker = new ReaderWorker();
   private calls = new Map<number, Pending>();
+  private draining = new Set<Pending>();
   private queued = new Map<() => void, number>();
   private foreground = 0;
   private background = 0;
@@ -19,7 +20,10 @@ export class Reader {
 
   constructor(readonly role: Role) {
     this.worker.onmessage = ({ data }: MessageEvent<Reply>) => this.calls.get(data.id)?.(data);
-    this.worker.onerror = this.worker.onmessageerror = () => this.close();
+    this.worker.onerror = this.worker.onmessageerror = () => {
+      this.close();
+      for (const finish of this.calls.values()) finish();
+    };
   }
 
   open(open: Omit<Open, 'role'>, signal: AbortSignal) {
@@ -80,36 +84,72 @@ export class Reader {
         command.batch = batch.id;
       }
       const { id } = command;
-      const notify = listener(signal)?.notify;
-      const active = new Map<string, Sample>();
-      command.observe = !!notify;
-      function finishReads(reason: Sample['reason']) {
-        for (const sample of active.values()) notify?.({ ...sample, outcome: 'cancelled', reason });
-        active.clear();
+      let cancelled: Sample['reason'];
+      let lastSync = 0;
+      let timer: number | undefined;
+      // 异常 Worker 不能无限保留已经退出的回调。正常路径由同通道回执收尾。
+      function guard() {
+        timer ??= setTimeout(() => {
+          timer = undefined;
+          if (cancelled) finish();
+          else reads?.synced(lastSync);
+        }, 2000);
       }
+      const sync = (until: number) => {
+        if (cancelled || !this.calls.has(id)) return;
+        lastSync = until;
+        guard();
+        try {
+          this.worker.postMessage({ id, sync: until } satisfies Command);
+        } catch {
+          reads?.synced(until);
+        }
+      };
+      const reads = listener(signal)?.notify ? new WorkerReads(signal, sync) : undefined;
+      command.observe = !!reads;
       const cancel = () => {
-        finishReads(stoppedBy(signal));
-        this.calls.delete(id);
-        if ('open' in command) this.close();
-        else this.worker.postMessage({ id, cancel: true } satisfies Command);
+        if (cancelled) return;
+        cancelled = this.closed ? 'closed' : stoppedBy(signal);
+        signal?.removeEventListener('abort', cancel);
         reject(new DOMException('读取已取消。', 'AbortError'));
+        try {
+          this.worker.postMessage({ id, cancel: true } satisfies Command);
+          if (reads) {
+            this.draining.add(finish);
+            if (this.draining.size > 128) this.draining.values().next().value!();
+            guard();
+            return;
+          }
+        } catch {
+          // 无法再向 Worker 发消息时，只结束已经观察到的读取。
+        }
+        finish();
       };
       signal?.addEventListener('abort', cancel, { once: true });
       const finish: Pending = (reply) => {
         if (reply && 'sample' in reply) {
-          const sample = reply.sample;
-          if (ongoing(sample)) active.set(sample.execution_id, sample);
-          else active.delete(sample.execution_id);
-          notify?.(sample);
+          reads?.record(reply.sample, !!cancelled);
+          return;
+        }
+        if (reply && 'sync' in reply) {
+          if (!cancelled && reply.sync === lastSync) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          reads?.synced(reply.sync);
           return;
         }
         if (reply && 'retry' in reply) {
-          if (!batch?.closed) batch?.notify?.(reply.retry);
+          if (!cancelled && !batch?.closed) batch?.notify?.(reply.retry);
           return;
         }
+        clearTimeout(timer);
         signal?.removeEventListener('abort', cancel);
         this.calls.delete(id);
-        finishReads(this.closed ? 'closed' : 'source');
+        this.draining.delete(finish);
+        reads?.finish(cancelled ?? (this.closed ? 'closed' : 'source'));
+        if (this.closed && !this.calls.size) this.worker.terminate();
+        if (cancelled) return;
         if (!reply || 'error' in reply)
           reject(Object.assign(failure(reply?.error ?? 'unavailable', 'zh', this.role), reply?.detail));
         else resolve(reply.value as T);
@@ -123,12 +163,13 @@ export class Reader {
     });
   }
 
-  close() {
+  close(drainOpen = false) {
     if (this.closed) return;
     this.closed = true;
     for (const start of this.queued.keys()) start();
-    this.worker.terminate();
-    for (const finish of this.calls.values()) finish();
+    if (!this.calls.size) this.worker.terminate();
+    // 未交给工作台的索引在检测取消时仍可收到已发出的诊断。挂载关闭要立即释放。
+    else if (!drainOpen || !this.draining.size) for (const finish of this.calls.values()) finish();
   }
 }
 

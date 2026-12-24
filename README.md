@@ -81,7 +81,7 @@ await workbench.ready;
 - 有 `prepareSource` 时，选好只读目录或检测完清单后，调用 [`prepareSource(input, ctx)`](src/sources.ts) 取得 `{ preparation, source }`。候选只提供名单与图标。用 `preparedPortrait({ preparation, champion }, ctx)` 逐张取图，地图传 `{ preparation, map, state }`。合法缺图返回空数据。读取失败、图片损坏和取消分别报告，损坏用 `image_invalid`。
 - 提交时使用同一份来源和配音，调用 `open(input, { ...ctx, preparation })`。目录会重新核对已用文件的读权限、大小和修改时间。成功后一次切换来源、试听与媒体授权。提交前取消、失败或替换候选时，原工作台仍可用。提前进入后允许继续取候选图标，完成后调用 `discardPreparation({ preparation }, ctx)` 释放标识，可重复调用。准备标识空闲五分钟失效，释放或过期不关闭已提交来源。
 - 有 `readProgress` 时，`ctx.onReadProgress` 回报等待、读取、处理、重试和缓存命中。序号按调用递增。`received_bytes` 只累加实际读取的响应正文，含重传。并行操作按 `execution_id` 和 `execution_bytes` 统计一次物理尝试，共享读者不重复加流量。终态以业务回执、异常或取消为准。下载流程仍独立使用 `onProgress`。
-- `ctx.onReadTrace` 可接收每次尝试的角色、公开 Bundle 编号、闭区间、字节数、状态和结果。没有响应头时省略状态。取消区分调用者、来源变化与关闭。后端不保留诊断历史，也不往回调写入私有地址、路径或原始异常。
+- `ctx.onReadTrace` 可接收每次尝试的角色、公开 Bundle 编号、闭区间、字节数、状态和结果。没有响应头时省略状态。取消区分调用者、来源变化与关闭。业务取消立即返回。Worker 已发出的诊断可能稍后送达，按原 `request_id` 和 `execution_id` 归并，不恢复进度或更改业务结果。后端不保留诊断历史，也不往回调写入私有地址、路径或原始异常。
 
 ### Riot CDN
 

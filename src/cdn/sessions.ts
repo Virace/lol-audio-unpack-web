@@ -106,7 +106,7 @@ class Indexes {
         this.loaded.add(source);
         return source;
       } catch (error) {
-        reader.close();
+        reader.close(shared.aborted && !this.closed);
         throw error;
       }
     });

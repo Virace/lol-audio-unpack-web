@@ -13,12 +13,17 @@ export type Index = ManifestEntry & {
   archives: { name: string; size: bigint }[];
 };
 export type Command = { id: number; observe?: boolean } & (
-  { open: Open } | { read: Read | Prefetch; batch?: number } | { cancel: true } | { finish: number }
+  | { open: Open }
+  | { read: Read | Prefetch; batch?: number }
+  | { cancel: true }
+  | { finish: number }
+  | { sync: number }
 );
 export type Reply = { id: number } & (
   | { value: Index | Uint8Array<ArrayBuffer> | undefined }
   | { retry: Parameters<Notify>[0] }
   | { sample: Sample }
+  | { sync: number }
   | { error: Failure; detail?: { readCode: string; attempts?: number } }
 );
 
@@ -234,6 +239,7 @@ self.onmessage = async ({ data }: MessageEvent<Command>) => {
     return;
   }
   if ('cancel' in data) return pending.get(id)?.abort();
+  if ('sync' in data) return send({ id, sync: data.sync });
   const controller = new AbortController();
   pending.set(id, controller);
   if (data.observe) observers.add(id);
