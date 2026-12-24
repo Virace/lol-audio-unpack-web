@@ -12,6 +12,7 @@ import { Catalog } from './game/catalog';
 import { Files } from './game/files';
 import { createTools } from './game/archives';
 import { Manifests } from './cdn/sessions';
+import { LcuCache } from './cdn/assets';
 import { observed, stopReading } from './cdn/feedback';
 import { failure } from './cdn/transport';
 import { image, Portraits } from './portraits';
@@ -143,11 +144,13 @@ export class Sources {
     };
     let client: Catalog | undefined;
     try {
-      client = new Catalog(await createTools(signal), files);
+      const portraitKey = remote?.lcuKey;
+      const cache = portraitKey ? new LcuCache(this.manifests.storage, portraitKey) : undefined;
+      client = new Catalog(await createTools(signal), files, cache);
       verify();
       await client.connect(ref, locale, this.classic, verify, signal);
       verify();
-      return { client, directory, input, generation: before, portraitKey: remote?.portraitKey };
+      return { client, directory, input, generation: before, portraitKey };
     } catch (error) {
       client?.close();
       signal.throwIfAborted();

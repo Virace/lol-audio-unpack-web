@@ -17,9 +17,23 @@ const pairs: ManifestPair[] = [
 ];
 export const candidates = { manifests, pairs };
 
-type Session = { choice: ManifestChoice; files: ManifestFiles; portraitKey?: string };
-type Loaded = Source & { keys: Set<string>; users: number; digest: string; pending?: Blob };
+type Session = { choice: ManifestChoice; files: ManifestFiles; lcuKey?: string };
+type Loaded = Source & {
+  keys: Set<string>;
+  users: number;
+  digest: string;
+  pending?: Blob;
+  buildSaved: boolean;
+};
 type Pending = Shared<Loaded>;
+
+function identity(source: Loaded) {
+  return source.index.manifest_id + '.' + source.digest;
+}
+
+function build({ builds }: Source['index']) {
+  return builds.content ?? builds.code;
+}
 
 function patch(version: string) {
   return version
@@ -86,6 +100,7 @@ class Indexes {
     bundles: string,
     signal: Cancellation,
     expected?: string,
+    storage?: ResourceStore,
     knownDigest?: string,
   ) {
     signal.throwIfAborted();
@@ -100,9 +115,14 @@ class Indexes {
       this.makeRoom();
       const reader = new Reader(this.role);
       try {
-        const index = await reader.open({ raw, expected, bundles }, shared);
+        const saved =
+          expected && storage ? await storage.get('version', this.role, expected + '.' + hash, shared) : undefined;
+        const cachedBuild = saved && new TextDecoder().decode(saved.bytes);
+        const index = await reader.open({ raw, expected, bundles, cachedBuild }, shared);
         shared.throwIfAborted();
-        const source: Loaded = { reader, index, keys: new Set([key]), users: 0, digest: hash };
+        const buildSaved = cachedBuild === build(index);
+        if (buildSaved) cacheNotice(shared, this.role, 'persistent');
+        const source: Loaded = { reader, index, keys: new Set([key]), users: 0, digest: hash, buildSaved };
         this.loaded.add(source);
         return source;
       } catch (error) {
@@ -127,7 +147,7 @@ class Indexes {
       const cached = await storage?.get('manifest', this.role, input.id, shared);
       if (cached) {
         try {
-          const source = await this.index(cached.bytes, bundles, shared, input.id, cached.digest);
+          const source = await this.index(cached.bytes, bundles, shared, input.id, storage, cached.digest);
           if (source.index.manifest_id !== input.id) throw failure('invalid');
           source.keys.add(key);
           cacheNotice(shared, this.role, 'persistent');
@@ -140,7 +160,7 @@ class Indexes {
       }
       const raw = await downloadManifest(input.id, this.role, shared);
       const copy = storage?.writable ? new Blob([raw]) : undefined;
-      const source = await this.index(raw, bundles, shared, input.id);
+      const source = await this.index(raw, bundles, shared, input.id, storage);
       // 索引也可能最先由文件打开，仍需独立核对每次官方请求的 ID。
       if (source.index.manifest_id !== input.id) throw failure('invalid');
       source.keys.add(key);
@@ -251,12 +271,18 @@ export class Manifests {
                 source.pending,
                 source.digest,
               );
+            if (!source.buildSaved && storage.writable) {
+              const bytes = new TextEncoder().encode(build(source.index));
+              source.buildSaved = await storage.putDerived('version', source.reader.role, identity(source), pair, [
+                bytes,
+              ]);
+            }
           }),
         );
         pair.throwIfAborted();
         if (this.closed || session.files.closed) throw failure('expired', language);
       }
-      session.portraitKey = storage && data ? data.index.manifest_id + '.' + data.digest : undefined;
+      session.lcuKey = storage && data ? identity(data) : undefined;
       return structuredClone(session.choice);
     } finally {
       // 任何一侧失败都取消另一侧尚未完成的等待，其他请求仍可继续使用共享读取。

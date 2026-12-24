@@ -5,7 +5,13 @@ import { retry, timeoutMs, type Notify } from './retry';
 import { BundleFeedback } from './bundle-feedback';
 import type { Sample } from './feedback';
 
-export type Open = { role: Role; raw: Uint8Array<ArrayBuffer>; expected?: string; bundles: string };
+export type Open = {
+  role: Role;
+  raw: Uint8Array<ArrayBuffer>;
+  expected?: string;
+  bundles: string;
+  cachedBuild?: string;
+};
 export type Read = { path: string; offset: bigint; length: number };
 export type Prefetch = { path: string; ranges: Span[] };
 export type Index = ManifestEntry & {
@@ -62,8 +68,22 @@ const observers = new Set<number>();
 const batches = new Map<number, Map<bigint, ManifestError>>();
 const cacheBytes = 16 * 1024 ** 2;
 
-// 从 PE 尾部按窗口查找版本。LCU 保留四段原文，只有 GAME 回退时合并构建号。
-async function exeVersion(file: RangeFile, role: Role, options: ReadOptions) {
+// 缓存只提供版本原文。按当前清单实际选中的文件重新核对格式和构建号。
+function parseBuild(role: Role, name: string, value: unknown): Pick<Index, 'version' | 'builds'> | undefined {
+  if (typeof value !== 'string') return;
+  if (name === metadata) {
+    if (/^\d+\.\d+\.\d+(?:\+[\w.-]+)?$/.test(value))
+      return { version: value.split('+')[0], builds: { content: value } };
+    return;
+  }
+  const match = /^(\d+\.\d+\.\d+)\.(\d{1,4})$/.exec(value);
+  if (!match) return;
+  const version = role === 'LCU' ? value : match[1] + match[2].padStart(4, '0');
+  return { version, builds: { code: value } };
+}
+
+// 从 PE 尾部按窗口查找四段版本原文。
+async function exeVersion(file: RangeFile, options: ReadOptions) {
   const decoder = new TextDecoder('utf-16le');
   const step = 1024n * 1024n;
   let overlap = '';
@@ -73,11 +93,8 @@ async function exeVersion(file: RangeFile, role: Role, options: ReadOptions) {
     const text = decoder.decode(bytes.subarray(Number(start % 2n))) + overlap;
     for (const label of ['ProductVersion', 'FileVersion']) {
       for (let i = text.indexOf(label); i >= 0; i = text.indexOf(label, i + label.length)) {
-        const match = /(\d+\.\d+\.\d+)\.(\d{1,4})(?!\d)/.exec(text.slice(i, i + 256));
-        if (match) {
-          const version = role === 'LCU' ? match[0] : match[1] + match[2].padStart(4, '0');
-          return { version, builds: { code: match[0] } };
-        }
+        const match = /\d+\.\d+\.\d+\.\d{1,4}(?!\d)/.exec(text.slice(i, i + 256));
+        if (match) return match[0];
       }
     }
     overlap = text.slice(0, 256);
@@ -86,23 +103,28 @@ async function exeVersion(file: RangeFile, role: Role, options: ReadOptions) {
   throw new Error();
 }
 
-async function inspectVersion(role: Role, options: ReadOptions): Promise<Pick<Index, 'version' | 'builds'>> {
+async function inspectVersion(role: Role, options: ReadOptions, cachedBuild?: string) {
   const info = role === 'LCU' ? manifest.find(client) : (manifest.find(metadata) ?? manifest.find(executable));
   if (!info || info.link || !info.size || !info.chunkCount) throw new Error();
+  if (info.name === metadata && info.size > 65536n) throw new Error();
+  const cached = parseBuild(role, info.name, cachedBuild);
+  if (cached) return cached;
   const file = manifest.openFile(info.name);
   try {
-    if (info.name !== metadata) return await exeVersion(file, role, options);
-    if (file.size > 65536n) throw new Error();
-    const bytes = await file.readAt(0n, file.size, options);
-    const content = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))?.version;
-    if (typeof content !== 'string' || !/^\d+\.\d+\.\d+(?:\+[\w.-]+)?$/.test(content)) throw new Error();
-    return { version: content.split('+')[0], builds: { content } };
+    let value: unknown;
+    if (info.name === metadata) {
+      const bytes = await file.readAt(0n, file.size, options);
+      value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))?.version;
+    } else value = await exeVersion(file, options);
+    const result = parseBuild(role, info.name, value);
+    if (!result) throw new Error();
+    return result;
   } finally {
     file.close();
   }
 }
 
-async function inspect({ raw, expected, bundles, role }: Open, options: ReadOptions): Promise<Index> {
+async function inspect({ raw, expected, bundles, role, cachedBuild }: Open, options: ReadOptions): Promise<Index> {
   feedback = new BundleFeedback(
     role,
     bundles,
@@ -161,7 +183,7 @@ async function inspect({ raw, expected, bundles, role }: Open, options: ReadOpti
   }
   if (!archives.length || (role === 'GAME' && !bases.some((base) => names.has(base)))) throw new Error();
   const manifest_id = manifest.id.toString(16).toUpperCase().padStart(16, '0');
-  return { manifest_id, archives, ...(await inspectVersion(role, options)) };
+  return { manifest_id, archives, ...(await inspectVersion(role, options, cachedBuild)) };
 }
 
 async function read(request: Read | Prefetch, signal: AbortSignal, id: number, batch?: number) {

@@ -1,6 +1,7 @@
 import type { Cancellation, Details, Entry, Language, Opened, RawTrack, TrackScope } from '../../contract/v1';
 import { ReadCache, readSignal } from '../reads';
 import { stopReading } from '../cdn/feedback';
+import type { LcuCache } from '../cdn/assets';
 import { Archives, type Tools } from './archives';
 import { champs, maps, type GameFiles } from './files';
 import { mapModes, type MapModes, Names, optional } from './names';
@@ -29,6 +30,7 @@ export class Catalog {
   constructor(
     readonly tools: Tools,
     private files: GameFiles,
+    private cache?: LcuCache,
   ) {}
 
   get remote() {
@@ -52,7 +54,7 @@ export class Catalog {
         .filter((name) => name.toLowerCase().startsWith(locale.toLowerCase() + '-assets'))
         .map((name) => dir + '/' + name);
       const request = this.signal(shared);
-      const group = await Archives.open(this.files, paths, this.tools, request);
+      const group = await Archives.open(this.files, paths, this.tools, request, { cache: this.cache });
       if (request.aborted) {
         group.close();
         request.throwIfAborted();
@@ -66,9 +68,13 @@ export class Catalog {
     const group = await this.packages(locale, signal);
     const hit = group.unique(assetsRoot + locale + '/v1/' + path + '.json');
     if (hit.entry.size > 16 * 1024 ** 2) throw new Error('资料过大 · ' + path);
-    const bytes = await group.asset(hit, signal);
-    signal?.throwIfAborted();
-    return JSON.parse(new TextDecoder().decode(bytes));
+    const load = async () => {
+      const bytes = await group.asset(hit, signal);
+      signal?.throwIfAborted();
+      return bytes;
+    };
+    if (this.cache && signal) return this.cache.metadata(locale, path, hit.entry.size, signal, load);
+    return JSON.parse(new TextDecoder().decode(await load()));
   }
 
   async mapAssets(id: number, signal: AbortSignal) {
@@ -217,7 +223,7 @@ export class Catalog {
       [champs + '/' + target.alias + '.wad.client'],
       this.tools,
       signal,
-      this.wads,
+      { pool: this.wads },
     );
     try {
       const prefix = 'data/characters/' + target.alias.toLowerCase() + '/skins/skin';
@@ -290,7 +296,7 @@ export class Catalog {
       const common = dir + 'Common.' + language + '.wad.client';
       if (this.files.has(common)) paths.push(common);
     }
-    return Archives.open(this.files, paths, this.tools, signal, this.remote ? this.wads : undefined);
+    return Archives.open(this.files, paths, this.tools, signal, { pool: this.remote ? this.wads : undefined });
   }
 
   // 已解压的条目可能命中缓存。交付与试听前重新打开原始 WAD，核对版本和读权限。

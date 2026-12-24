@@ -1,6 +1,7 @@
 import type { EntryWindow, Wad, WadEntry, Wads } from 'league-tools-web';
 import { batchOf, ReadCache, Readers } from '../reads';
 import type { GameSource } from './files';
+import type { LcuCache } from '../cdn/assets';
 
 type Access = { start: bigint; end: bigint; signal: AbortSignal; done: Promise<void> };
 
@@ -16,22 +17,31 @@ export class WadFile {
     private remote: boolean,
   ) {}
 
-  async open(wads: Wads, options: Parameters<Wads['open']>[1], signal: AbortSignal) {
+  async open(wads: Wads, options: Parameters<Wads['open']>[1], signal: AbortSignal, cache?: LcuCache) {
     const { input } = this;
-    let opening: AbortSignal | undefined = signal;
-    this.wad = await wads.open(
-      {
-        size: input.size,
-        readAt: (offset, length) => {
-          if (length > 256 * 1024 ** 2) throw new Error('单次读取超过 256 MiB。');
-          if (!this.remote) return input.readAt(offset, length);
-          const owner = opening ?? this.owner(offset, offset + BigInt(length));
-          owner.throwIfAborted();
-          return input.readAt(offset, length, owner);
+    const read = async (offset: bigint, length: number) => {
+      signal.throwIfAborted();
+      return input.readAt(offset, length, signal);
+    };
+    let opening: typeof read | undefined;
+    const open = (directory: typeof read) => {
+      opening = directory;
+      return wads.open(
+        {
+          size: input.size,
+          readAt: (offset, length) => {
+            if (length > 256 * 1024 ** 2) throw new Error('单次读取超过 256 MiB。');
+            if (!this.remote) return input.readAt(offset, length);
+            if (opening) return opening(offset, length);
+            const owner = this.owner(offset, offset + BigInt(length));
+            owner.throwIfAborted();
+            return input.readAt(offset, length, owner);
+          },
         },
-      },
-      options,
-    );
+        options,
+      );
+    };
+    this.wad = cache && options?.name ? await cache.directory(options.name, signal, read, open) : await open(read);
     opening = undefined;
     return this;
   }

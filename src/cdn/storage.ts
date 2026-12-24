@@ -9,8 +9,12 @@ export const smallPortrait = 96 * 1024;
 const budget = {
   manifest: { size: 96 * 1024 ** 2, count: 8, item: 64 * 1024 ** 2 },
   portrait: { size: 24 * 1024 ** 2, count: 800, item: 4 * 1024 ** 2 },
+  version: { size: 256 * 1024, count: 32, item: 64 * 1024 },
+  wad: { size: 24 * 1024 ** 2, count: 64, item: 8 * 1024 ** 2 },
+  metadata: { size: 8 * 1024 ** 2, count: 96, item: 2 * 1024 ** 2 },
 };
 type Kind = keyof typeof budget;
+type Derived = Exclude<Kind, 'manifest' | 'portrait'>;
 type Meta = { key: string; size: number; time: number };
 type Stored = Meta & { digest: string; content: Blob | ArrayBuffer };
 type Entry = Omit<Stored, 'time'>;
@@ -27,9 +31,18 @@ export async function digest(bytes: Uint8Array<ArrayBuffer>) {
   return Array.from(new Uint8Array(hash), (value) => value.toString(16).padStart(2, '0')).join('');
 }
 
+// 派生数据同时校验归属，避免语言、路径或清单间的完整副本被错置。
+function derivedDigest(kind: Derived, key: string, bytes: Uint8Array) {
+  const prefix = new TextEncoder().encode(kind + '|' + key + '\0');
+  const data = new Uint8Array(prefix.length + bytes.length);
+  data.set(prefix);
+  data.set(bytes, prefix.length);
+  return digest(data);
+}
+
 function connect() {
   return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('lau-cdn-resources', 1);
+    const request = indexedDB.open('lau-cdn-resources', 2);
     let expired = false;
     const failed = () => {
       expired = true;
@@ -38,8 +51,10 @@ function connect() {
     };
     const timer = setTimeout(failed, 2000);
     request.onblocked = request.onerror = failed;
-    request.onupgradeneeded = () => {
-      for (const name of ['manifest', 'portrait', 'usage']) request.result.createObjectStore(name);
+    request.onupgradeneeded = ({ oldVersion }) => {
+      if (oldVersion < 1)
+        for (const name of ['manifest', 'portrait', 'usage']) request.result.createObjectStore(name);
+      for (const name of ['version', 'wad', 'metadata']) request.result.createObjectStore(name);
     };
     request.onsuccess = () => {
       clearTimeout(timer);
@@ -106,6 +121,10 @@ export class ResourceStore {
 
   constructor(private trusted: string) {}
 
+  private key(role: Role, identifier: string) {
+    return [revision, this.trusted, role, identifier].join('|');
+  }
+
   get writable() {
     return !this.disabled && !this.closed;
   }
@@ -133,7 +152,7 @@ export class ResourceStore {
   async get(kind: Kind, role: Role, identifier: string, signal: Cancellation) {
     // 首次拒绝已随检测或失败的那张图片上报。继续准备其余头像时不重复几百次。
     if (kind === 'portrait' && this.disabled) return;
-    const key = [revision, this.trusted, role, identifier].join('|');
+    const key = this.key(role, identifier);
     const item = await this.use(signal, role, (db) =>
       transaction<Stored | undefined>(db, [kind], 'readonly', signal, (tx, result) => {
         const request = tx.objectStore(kind).get(key);
@@ -154,7 +173,8 @@ export class ResourceStore {
       return;
     try {
       const bytes = new Uint8Array(item.content instanceof Blob ? await item.content.arrayBuffer() : item.content);
-      if ((await digest(bytes)) !== item.digest) return;
+      const hash = kind === 'manifest' || kind === 'portrait' ? digest(bytes) : derivedDigest(kind, key, bytes);
+      if ((await hash) !== item.digest) return;
       signal.throwIfAborted();
       return { bytes, digest: item.digest };
     } catch {
@@ -162,8 +182,24 @@ export class ResourceStore {
     }
   }
 
+  async putDerived(kind: Derived, role: Role, identifier: string, signal: AbortSignal, parts: Uint8Array[]) {
+    signal.throwIfAborted();
+    const size = parts.reduce((total, part) => total + part.length, 0);
+    if (!this.writable || !size || size > budget[kind].item) return false;
+    const key = this.key(role, identifier);
+    const content = new Uint8Array(size);
+    let start = 0;
+    for (const part of parts) {
+      content.set(part, start);
+      start += part.length;
+    }
+    const hash = await derivedDigest(kind, key, content);
+    await this.save(kind, role, signal, [{ key, size, content: content.buffer, digest: hash }]);
+    return this.writable;
+  }
+
   async put(
-    kind: Kind,
+    kind: 'manifest' | 'portrait',
     role: Role,
     identifier: string,
     signal: AbortSignal,
@@ -173,7 +209,7 @@ export class ResourceStore {
     signal.throwIfAborted();
     const size = length(content);
     if (!size || size > budget[kind].item || !this.writable) return;
-    const key = [revision, this.trusted, role, identifier].join('|');
+    const key = this.key(role, identifier);
     const item = { key, size, content, digest: hash };
     if (kind !== 'portrait' || size > smallPortrait) return this.save(kind, role, signal, [item]);
     // 相邻到达的小图共用一次用量查询和提交。仍等到事务完成才返回，重载可立即命中。

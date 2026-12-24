@@ -11,6 +11,7 @@ import { ZSTDDecoder } from 'zstddec';
 import { readSignal } from '../reads';
 import type { GameFiles, GameSource } from './files';
 import { WadFile, type WadPool } from './wad-pool';
+import type { LcuCache } from '../cdn/assets';
 
 // 同步检查与底层区间读取共用同一信号，既能丢弃迟到结果，也能停掉仍在传输的分片。
 export function guard(signal: AbortSignal, verify: () => void) {
@@ -99,7 +100,13 @@ export class Archives {
     return signal ? readSignal(this.lifetime.signal, signal) : this.lifetime.signal;
   }
 
-  static async open(files: GameFiles, paths: string[], tools: Tools, signal?: AbortSignal, pool?: WadPool) {
+  static async open(
+    files: GameFiles,
+    paths: string[],
+    tools: Tools,
+    signal?: AbortSignal,
+    { pool, cache }: { pool?: WadPool; cache?: LcuCache } = {},
+  ) {
     const archives = new Archives(files.remote, signal);
     try {
       const order = await readInOrder(files.remote, paths, async (path) => {
@@ -107,7 +114,7 @@ export class Archives {
         const item = await files.open(path);
         const name = item.path.replace(/^Game\//i, '');
         const open = (request: AbortSignal) =>
-          new WadFile(item.file, files.remote).open(tools.wad, { name, decompress }, request);
+          new WadFile(item.file, files.remote).open(tools.wad, { name, decompress }, request, cache);
         const part = pool
           ? await pool.acquire(item.path, archives.signal, open)
           : await open(archives.signal).then((file) => ({ file, release: () => file.close() }));
