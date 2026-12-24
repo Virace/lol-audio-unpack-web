@@ -3,6 +3,7 @@ import type {
   DeliveryPreview,
   DirectPreview,
   Filename,
+  Language,
   Position,
   Resources,
   SampleFormat,
@@ -71,6 +72,7 @@ function reserve(file: Filename, used: Set<string>): Filename {
 type Job = {
   client: Catalog;
   bundle: Resources;
+  language: Language;
   session: Selection;
   active: (item: Position) => Listing | undefined;
   check: Check;
@@ -111,7 +113,7 @@ class Preparation {
   ) {}
 
   private fail(choice: Choice, step: Step, error: unknown, files?: Filename[]) {
-    const { client, check } = this.job;
+    const { client, language, check } = this.job;
     check();
     if (
       !this.input.allowPartial ||
@@ -120,7 +122,7 @@ class Preparation {
     )
       throw error;
     this.failures.push(
-      ...problem(client.source, choice.item, choice.index, step, error, this.input.format, files),
+      ...problem(client.source, language, choice.item, choice.index, step, error, this.input.format, files),
     );
   }
 

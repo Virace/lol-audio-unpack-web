@@ -4,27 +4,49 @@ import type {
   DeliveryStage,
   DirectPreview,
   Filename,
+  Language,
   Opened,
   Position,
 } from '../../contract/v1';
 import { pathOf } from './archive';
 
+// 失败原因按请求语言给出，与配音和文件命名语言独立。页面和 ZIP 使用同一份明细。
 const reasons = {
-  preparing: ['preparing', '无法重新打开或核实该组声音。'],
-  locating: ['planning', '媒体位置或所选事件无效。'],
-  filtering: ['planning', '无法核实独有音频。'],
-  naming: ['planning', '无法确定导出路径。'],
-  verifying: ['preparing', '未能确认原件仍可访问且未变化。'],
-  reading: ['reading', '无法读取完整原件。'],
-  original: ['preparing', '无法生成所选原件。'],
-  converting: ['converting', '无法将原件转换成所选 WAV 格式。'],
-  fragment: ['planning', '预加载片段只能下载原件。'],
-} satisfies Record<string, [DeliveryStage, string]>;
+  preparing: ['preparing', '无法重新打开或核实该组声音。', 'Could not reopen or verify this group of sounds.'],
+  locating: ['planning', '媒体位置或所选事件无效。', 'The media location or selected event is invalid.'],
+  filtering: ['planning', '无法核实独有音频。', 'Could not determine whether this sound is unique.'],
+  naming: ['planning', '无法确定导出路径。', 'Could not determine the export path.'],
+  verifying: [
+    'preparing',
+    '未能确认原件仍可访问且未变化。',
+    'Could not verify that the original is still accessible and unchanged.',
+  ],
+  reading: ['reading', '无法读取完整原件。', 'Could not read the complete original file.'],
+  original: ['preparing', '无法生成所选原件。', 'Could not prepare the original file for download.'],
+  converting: [
+    'converting',
+    '无法将原件转换成所选 WAV 格式。',
+    'Could not convert the original to the selected WAV format.',
+  ],
+  fragment: [
+    'planning',
+    '预加载片段只能下载原件。',
+    'Preloaded fragments are only available in their original format.',
+  ],
+} satisfies Record<string, [DeliveryStage, string, string]>;
 export type Step = keyof typeof reasons;
+
+const readErrors = new Map<string, Record<Language, string>>([
+  ['short_read', { zh: '收到的分片数据不完整。', en: 'The downloaded chunk was incomplete.' }],
+  ['timeout', { zh: '读取分片超时。', en: 'The chunk request timed out.' }],
+  ['network_error', { zh: '网络错误导致分片读取失败。', en: 'A network error interrupted the chunk request.' }],
+  ['http_status', { zh: '服务器未能返回请求的分片。', en: 'The server did not return the requested chunk.' }],
+]);
 
 // 不透传原异常、绝对路径、会话凭据或堆栈。只有已规划的相对成品路径可进入报告。
 export function problem(
   client: Opened,
+  language: Language,
   item: Position,
   index: number,
   step: Step,
@@ -36,7 +58,8 @@ export function problem(
   const data = cause as { attempts?: number; readCode?: string } | undefined;
   const read = data?.readCode;
   const attempts = data?.attempts ?? 1;
-  const [stage, error] = reasons[step];
+  const [stage, zh, en] = reasons[step];
+  const error = (read ? readErrors.get(read)?.[language] : undefined) ?? (language === 'en' ? en : zh);
   const common: DeliveryFailure = {
     index,
     version: /^(?:\d+\.){1,3}\d+/.exec(client.builds.content || client.builds.code)?.[0],

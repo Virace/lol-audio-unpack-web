@@ -179,6 +179,7 @@ export function createBackend(resources: Resources): Backend {
     return {
       client,
       bundle,
+      language: ctx.language,
       session,
       active: (item: Position) => active.get(slotId(client.target(item.scope), item.scope.lobby))?.listing,
       check: guard(client.signal(ctx.signal), () => {
