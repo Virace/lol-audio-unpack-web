@@ -22,6 +22,36 @@ export function preview(
   let released = false;
   let paused = false;
   let reading: AbortController | undefined;
+  let original: Promise<Uint8Array<ArrayBuffer>> | undefined;
+  let restart: number | undefined;
+  let attempt = 0;
+  let cancelStart: (() => void) | undefined;
+
+  // 部分浏览器在缺少用户手势时既不启动也不拒绝 resume。只限制起播许可的等待，
+  // 不缩短网络读取预算。迟到的许可不能自行播放，下一次点击仍在同一会话尝试。
+  async function activate() {
+    let timer: number | undefined;
+    const bounded = new Promise<boolean>((resolve) => {
+      cancelStart = () => resolve(false);
+      timer = window.setTimeout(() => resolve(context.state === 'running'), 1500);
+    });
+    const cancel = cancelStart;
+    try {
+      return await Promise.race([context.resume().then(() => true), bounded]);
+    } catch (error) {
+      if ((error as Error)?.name === 'NotAllowedError') return false;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      if (cancelStart === cancel) cancelStart = undefined;
+    }
+  }
+
+  function cancelActivation() {
+    attempt++;
+    cancelStart?.();
+    cancelStart = undefined;
+  }
 
   function change(patch: Partial<PreviewState>) {
     if (released) return;
@@ -41,8 +71,11 @@ export function preview(
   }
   function clear() {
     token++;
+    cancelActivation();
     reading?.abort();
     reading = undefined;
+    original = undefined;
+    restart = undefined;
     for (const node of queue.keys()) {
       node.onended = null;
       node.stop();
@@ -54,7 +87,7 @@ export function preview(
   function fail(error: Error) {
     clear();
     worker.postMessage({ op: 'stop', token });
-    change({ phase: error.name === 'NotAllowedError' ? 'blocked' : 'failed', error });
+    change({ phase: 'failed', error });
   }
   function schedule(block: Block) {
     const { planes, rate, start, total, end, peaks } = block;
@@ -77,7 +110,8 @@ export function preview(
       else worker.postMessage({ op: 'next', token });
     };
     node.start(when, offset);
-    change({ phase: paused ? 'paused' : 'playing', channels: planes.length, rate, duration: total / rate, peaks });
+    const phase = paused ? 'paused' : cancelStart ? 'loading' : 'playing';
+    change({ phase, channels: planes.length, rate, duration: total / rate, peaks });
   }
   worker.onmessage = ({ data }: MessageEvent<Block | { token: number; error: string }>) => {
     if (data.token !== token || released) return;
@@ -123,28 +157,49 @@ export function preview(
     },
     async play() {
       if (released || state.phase === 'playing' || state.phase === 'loading') return;
-      const current = token;
-      const resume = state.phase === 'paused';
+      const current = ++attempt;
+      const resume = state.phase === 'paused' || state.phase === 'blocked';
       paused = false;
       change({ phase: 'loading', error: undefined });
+      if (current !== attempt) return;
       try {
-        // 先在点击手势中启动音频环境，再取原件。暂停保留 Worker 和已排队的帧。
-        const started = context.resume();
-        if (resume) {
-          await started;
-          if (current === token && !paused && queue.size) change({ phase: 'playing' });
+        const started = activate();
+        if (!resume) {
+          const controller = new AbortController();
+          reading = controller;
+          original = Promise.resolve().then(() => read(controller.signal));
+        }
+        // 暂停或待手动继续时保留同一份在途或已读原件。交给 Worker 后复用该解码流。
+        const [running, bytes] = await Promise.all([started, original]);
+        if (current !== attempt) return;
+        if (!running) {
+          const position = clock();
+          if (!bytes) {
+            // 暂停后继续也可能受阻。撤去已排队的帧，防止旧许可迟到时声音自行恢复。
+            // Worker 保留解码流，下次点击从同一位置补帧。
+            clear();
+            restart = position;
+          }
+          change({ phase: 'blocked', position });
           return;
         }
-        reading = new AbortController();
-        const [, bytes] = await Promise.all([started, read(reading.signal)]);
-        if (token === current) worker.postMessage({ op: 'open', token, name, bytes, region }, [bytes.buffer]);
+        if (bytes) {
+          original = undefined;
+          reading = undefined;
+          worker.postMessage({ op: 'open', token, name, bytes, region }, [bytes.buffer]);
+        } else if (restart !== undefined) {
+          const seconds = restart;
+          restart = undefined;
+          worker.postMessage({ op: 'seek', token, seconds, region });
+        } else if (queue.size) change({ phase: 'playing' });
       } catch (error) {
-        if (token === current) fail(error as Error);
+        if (current === attempt) fail(error as Error);
       }
     },
     pause() {
       if (released || !['playing', 'loading'].includes(state.phase)) return;
       paused = true;
+      cancelActivation();
       void context.suspend();
       change({ position: clock(), phase: 'paused' });
     },
