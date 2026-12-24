@@ -9,11 +9,11 @@ $env:LAU_RESOURCES = '完整资源 JSON 的绝对路径'
 npm run package
 ~~~
 
-[打包器](tools/package.mjs) 编译并回读 ZIP，核对逐文件摘要。给出 `LAU_RESOURCES` 后还检查整个 JSON 的字节数、SHA-256、内部修订和格式，调用实际后端握手。未提供时只生成后端 ZIP 和清单，不生成资源。更换资源修订时从 LAU 的已知提交按 [README](README.md#接入工作台) 重新导出，同步 [资源来源和摘要](tools/resources.json)。资源文件只随发行附件分发，不能把临时目录或词表提交到源码。最低工作台 1.1.0，后端 API 1.1，资源格式 1。工作台仍可按能力兼容 API 1.0 的目录来源。
+[打包器](tools/package.mjs) 编译并回读 ZIP，核对逐文件摘要。给出 `LAU_RESOURCES` 后还检查整个 JSON 的字节数、SHA-256、内部修订和格式，调用实际后端握手。未提供时只生成后端 ZIP 和清单，不生成资源。更换资源修订时从 LAU 的已知提交按 [README](README.md#接入工作台) 重新导出，同步 [资源来源和摘要](tools/resources.json)。资源文件只随发行附件分发，不能把临时目录或词表提交到源码。最低工作台 1.1.0，后端 API 1.2，资源格式 1。握手同时提供 `riotCdn.manifests` 和 `riotCdn.pairs`。工作台按能力兼容旧单 GAME 和目录来源。
 
 同一次交付的三个文件位于 `release/`。
 
-- `lol-audio-unpack-web-<版本>-backend.zip` 包含整个 `dist/`，保留入口、Worker、WASM 和许可。
+- `lol-audio-unpack-web-<版本>-backend.zip` 包含整个 `dist/`，保留入口、Worker、WASM 和许可。打包器分别检查 `reader-worker` 和 `stream-worker`，带资源构建还检查握手中的 `riotCdn.pairs` 非空。
 - `lol-audio-unpack-web-<版本>-manifest.json` 记录仓库、提交、绑定版本、最低工作台、API、资源和 ZIP 摘要。提交为 null 仅用于本地预览。
 - `lau-resources-v1.json` 为清单对应的 LAU 导出原件。文件摘要和 JSON 中的 revision 分别核对。
 
@@ -23,7 +23,14 @@ npm run package
 
 Riot CDN 要求[站点响应头](../lol-audio-unpack-workbench/site/_headers)的 `connect-src` 同时覆盖同源、`https://lol.secure.dyn.riotcdn.net/channels/public/releases/` 和 [README 列出的两个 Bundle 目录](README.md#riot-cdn)。核对宿主页和清单 Worker 实际获得的策略。只允许同源时仍能加载目录，但会阻止清单和分片。
 
-用无目录授权的新会话从候选、ID 和文件检测 GAME。核对[样本和各阶段请求](docs/features.md#riot-cdn-联调)、非 GAME 与无效地址、失败后重试、换配音、切源与旧凭据。确认打开不重下清单，文件输入不上传，206 范围与内容正确，整包 200 被拒绝。验证浏览器能从同一来源检索、试听、下载和解包。更新后端随包候选时，以实际 RMAN 和元数据为准。
+用无目录授权的会话核对[样本和各阶段请求](docs/features.md#riot-cdn-联调)。工作台版本相同的不同构建可能支持不同的清单输入，记录契约包和静态包的摘要。更新候选时分别核对真实 RMAN、角色和完整版本。
+
+按[选版契约](../lol-audio-unpack-workbench/contract/v1/riot-cdn.md)核对工作台的 `GET /audio-data/v1/versions.json`。静态表为 UTF-8 JSON，`live` 按数字主次号升序，每个补丁至多一行。`pbe` 为同结构的一行或 `null`。每行仅含字符串 `patch`、`gameId`、`lcuId`，双 ID 保留 16 位大写十六进制及前导零。用同一地区和补丁的 Windows 清单，另存取样和可用性记录。以 `ETag` 和 `Cache-Control: no-cache` 重验证，304 复用原响应。核对超时、坏表及取消后原来源和手动入口仍可用。单独验证后端时直接传选好的双 ID，另记宿主读表是否实测。
+
+1. 双清单工作台从候选、双 ID、双文件和两个混合方向检测。确认首次可用时优先 `zh_CN`，打开后能用数字 ID 找到中文英雄、皮肤、技能和原画。切换资料语言与切换配音分别核对。单 GAME 和旧工作台仍能检索、试听、下载和解包。
+2. 核对角色反置、主次版本不符、无效地址、取消和失败后重试。显式提供的 LCU 失败时保留当前来源。同 GAME 更换 LCU、换配音、切回目录后，旧位置和凭据失效。
+3. 文件输入不上传，打开不重下清单。记录检测、打开、详情、图像、重复查询和切换的请求数、字节数和索引内存。确认分片为 206、范围与内容正确，拒绝整包 200。关闭后检查 Worker 释放。
+4. 两个补丁分别追到具体事件、物理位置、播放结束以及落盘的原件、WAV 和 ZIP。按同一输入核对独立原件与解码结果。记录静音播放和设备实听各自的结果。对比性能时固定操作次序，区分首次和重复调用，装备列表与取图分开计时，也核对全部图标和完整导出耗时。
 
 在浏览器选择真实客户端根目录，选定已安装的配音，等英雄或地图名单加载完成，再检索已知事件、试听和下载原件。启用目录记忆时刷新，核对配音和检索结果。记录浏览器报错，区分实际出声和静音播放、发起下载和写盘完成。
 

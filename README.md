@@ -7,7 +7,7 @@
 | 仓库 | 维护范围 |
 | --- | --- |
 | [lol-audio-unpack-workbench](../lol-audio-unpack-workbench/README.md) | 统一前端和 [v1 业务契约](../lol-audio-unpack-workbench/contract/v1/README.md)。负责界面、搜索筛选、选中状态、播放器控件和导出交互 |
-| [lol-audio-unpack-web](src/index.ts) | 本仓。把授权目录或 GAME 清单映射为工作台来源，提供媒体目录、事件关联、试听会话和下载 |
+| [lol-audio-unpack-web](src/index.ts) | 本仓。把授权目录或 GAME 与可选 LCU 清单映射为工作台来源，提供游戏资料、媒体目录、事件关联、试听会话和下载 |
 | [lol-audio-unpack](../../Python/lol-audio-unpack/README.md) | LAU 本体、Python 本机后端、业务资源、媒体库及任务。完整版随包带工作台 |
 
 这三个项目和下列四个上游均由同一维护者维护。每个上游在同一个源码仓维护 Python 与 Web 两套绑定，分别交付 Python 包和 npm 包。修复按职责放回对应仓，按影响范围协调发版。仓间链接供维护者定位，构建只使用本仓文件和锁定依赖。
@@ -50,7 +50,7 @@ aube run build
 
 ## 接入工作台
 
-后端提供 API 1.1，资源格式 1，最低工作台 1.1.0。使用包含 [Riot CDN 可选接口](../lol-audio-unpack-workbench/contract/v1/riot-cdn.md)的工作台构建，站点需同时允许相应的跨域请求。工作台按 `capabilities.riotCdn` 启用检测，目录调用仍沿用 API 1.0 的形式。配对和兼容性检查见[发行说明](RELEASING.md#本地配对验收)。
+后端提供 API 1.2，资源格式 1，最低工作台 1.1.0。双清单需要支持 [`riotCdn.pairs`](../lol-audio-unpack-workbench/contract/v1/riot-cdn.md) 的工作台构建，本地已核对 `9a6cce4`。只识别 `riotCdn.manifests` 的旧构建仍可使用 API 1.1 的单 GAME 输入。目录调用沿用 API 1.0。站点的跨域策略与配对检查见[发行说明](RELEASING.md#本地配对验收)。
 
 本仓的[六份类型快照](contract/v1/index.ts)仅参与类型检查。升级时按工作台发行清单核对同一份 `-contract.zip` 和文件摘要，同步 `contract/v1/` 下的 `index.ts`、`operations.ts`、`playback.ts` 和三份 `wire-*.ts`。使用 [LAU 资源生成器](../../Python/lol-audio-unpack/lol_audio_unpack/web/resources.py) 的完整输出，保留原修订。需要生成时在 **LAU 主仓** 运行，输出文件须尚不存在。
 
@@ -76,10 +76,19 @@ await workbench.ready;
 
 ### Riot CDN
 
-在“Riot CDN”里选候选版本、输入 16 位十六进制清单 ID 或选一个不超过 64 MiB 的非空 `.manifest` 文件。点“检测版本”，选配音，再确认进入。随包候选是已核对过的 Windows GAME 清单快照，可能被上游下架。手填可以使用列表外的 ID，保留前导零。选择文件可以省去下载清单，版本和游戏资源仍需联网读取。
+在“Riot CDN”里选版本，点“检测可用性”，选配音，再确认进入。首次可用时优先简体中文。随包候选取自 [EUW1 Windows 清单快照](https://github.com/Morilli/riot-manifests/tree/6f3882ccb145a6ac5fafee2dd53d241276ff95e4/LoL/EUW1/windows)，由后端逐份核对，可能被上游下架。同一游戏版本可以有多个组合。
 
-- [检测](src/cdn/reader-worker.ts)核对 RMAN 头和请求 ID，读取根目录 `content-metadata.json`，缺少该文件时才按需查找游戏程序版本。只列基础包和配音包能配对的对象。缺 LCU 时保留英雄内部名、已核实的皮肤序号、地图编号和原始事件，不加载大厅音频或推断主款、人物关系。
-- [会话](src/cdn/sessions.ts)通过 `inspectManifest(input, ctx)` 返回版本、配音和候选引用。`open({ kind: 'cdn', source_ref, locale }, ctx)` 成功后才切换。换配音沿用引用，重新取得 `source_stamp`。检测、取消或打开失败保留当前来源。同一 Bundle 目录下，按 ID 合并下载，按清单实际内容共享解析结果。最多保留两份索引，空闲引用失效时重新检测。历史由工作台按站点保存成功打开的 ID。
+支持[在线选版](../lol-audio-unpack-workbench/contract/v1/riot-cdn.md)的工作台在 `riotCdn.pairs` 非空时，从同源 `/audio-data/v1/versions.json` 读取游戏版本。首版随站附带固定表。后续更换供表方仍用同一路径和字段。工作台选好后只把两个 ID 交给后端检测。读表失败可重新展开，仍能用随包候选、手填或文件，当前来源不变。根目录 `/versions.json` 记录站点组成。
+
+手动输入时 GAME 必填，LCU 可留空。两侧各选 16 位十六进制 ID 或非空的 `.manifest` 文件，每份上限 64 MiB，可以混用。保留 ID 的前导零。选文件能省去该侧清单下载，版本与资源分片仍需联网读取。
+
+- **GAME** 提供游戏声音。CDN 从[固定的 18 个配音地区](src/cdn/reader-worker.ts)中列出当前清单有配套基础包和语言包的选项。`zh_TW`、`th_TH`、`vi_VN` 不单列为配音。选定后只列包齐全的对象。只提供 GAME 时保留英雄内部名、主包 BIN 能核实的皮肤序号、地图编号和原始事件，跳过大厅和依赖名单的关联。
+- [历史配音](src/game/banks.ts)可能在 BIN 声明 `VO/en_US`，在实际 WAD 使用所选地区。仅当原路径不存在且地区路径唯一命中所选语言包时，按实际路径关联事件、媒体及导出。两种布局冲突时拒绝猜选。不同补丁的事件名和媒体 ID 可能不同，见[两版样本](docs/features.md#riot-cdn-联调)。
+- **LCU** 提供名称、皮肤、技能、图像和大厅音频。打开时读取所需语言的资料包目录和名单，按 GAME 中可用的对象核对。选择英雄后再读详情和图像。经典英雄与主款的关联需逐个核对英雄详情，目前仅本机目录提供。缺少相应地区的大厅语音时保留提示。
+- [检测](src/cdn/reader-worker.ts)分别核对 RMAN 头、请求 ID、角色和内容。GAME 读取根目录 `content-metadata.json`，缺文件才查游戏程序版本。LCU 核对 `LeagueClient.exe` 和 `Plugins/rcp-be-lol-game-data`，读取客户端版本。两份清单的游戏主次版本须一致。指定 LCU 后若校验失败，需修正或主动留空再检测。
+- [会话](src/cdn/sessions.ts)接受 `inspectManifest({ game, lcu }, ctx)`，两侧各传 `{ manifest_id }` 或 `{ file }`。只用 GAME 时直接传 `inspectManifest({ manifest_id }, ctx)` 或 `inspectManifest({ file }, ctx)`。两种模式都可在顶层指定 `bundle_url`。配对回执在 GAME 的完整版本、ID、配音和 `source_ref` 之外提供 `lcu` 的完整版本与 ID。`open({ kind: 'cdn', source_ref, locale }, ctx)` 成功后才切源。换配音沿用引用，重新取得 `source_stamp`。检测、取消或打开失败保留当前来源。工作台按站点记录成功打开的 ID 组合。
+- 索引按角色、清单内容和 Bundle 目录隔离。同侧按 ID 合并下载，文件与在线清单核对字节摘要后才共享索引。每个角色最多保留两份索引，空闲引用过期时重新检测。更换任一侧会得到不同的组合引用。
+- 同一清单来源和配音下，独立音频筛选最多缓存四位英雄的判定。换源、换配音或关闭时清空。远端装备列表先查图标目录，工作台实际请求时再读取和验证 PNG。多次请求同一项时，最后一位等待者取消才会中止共享读取。
 - [网络读取](src/cdn/transport.ts)默认使用 `https://lol.secure.dyn.riotcdn.net/channels/public/`。自定义 Bundle 目录仅接受该地址下的 `bundles/` 或 `https://lol.dyn.riotcdn.net/channels/public/bundles/`，不带凭据、查询和片段，不跟随重定向。分片须返回 206，检查可见的范围头、长度和内容，拒绝整包 200。每份索引的分片缓存上限为 16 MiB，关闭挂载释放 Worker。
 
 ### 本机目录
