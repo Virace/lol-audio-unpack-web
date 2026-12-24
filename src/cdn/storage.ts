@@ -1,17 +1,26 @@
 import type { Cancellation } from '../../contract/v1';
-import { cacheNotice } from './feedback';
+import { cacheNotice, inherit } from './feedback';
 import type { Role } from './transport';
 
 // 只允许默认来源。格式或校验规则变化时更新命名空间，保留总容量限制。
 const revision = 'v1';
 const age = 14 * 86400_000;
+export const smallPortrait = 96 * 1024;
 const budget = {
   manifest: { size: 96 * 1024 ** 2, count: 8, item: 64 * 1024 ** 2 },
   portrait: { size: 24 * 1024 ** 2, count: 800, item: 4 * 1024 ** 2 },
 };
 type Kind = keyof typeof budget;
 type Meta = { key: string; size: number; time: number };
-type Stored = Meta & { digest: string; content: Blob };
+type Stored = Meta & { digest: string; content: Blob | ArrayBuffer };
+type Entry = Omit<Stored, 'time'>;
+type Pending = { item: Entry; signal: AbortSignal; finish: (done: Promise<void>) => void };
+
+function length(content: Stored['content']) {
+  if (content instanceof Blob) return content.size;
+  if (content instanceof ArrayBuffer) return content.byteLength;
+  return 0;
+}
 
 export async function digest(bytes: Uint8Array<ArrayBuffer>) {
   const hash = await crypto.subtle.digest('SHA-256', bytes);
@@ -54,7 +63,7 @@ function transaction<T>(
 ) {
   return new Promise<T>((resolve, reject) => {
     signal.throwIfAborted();
-    const tx = db.transaction(stores, mode);
+    const tx = db.transaction(stores, mode, { durability: 'relaxed' });
     let result: T;
     const stop = () => {
       try {
@@ -90,6 +99,8 @@ function transaction<T>(
 /** IDB 是经校验的下载副本，不能凭缓存签发来源引用或媒体凭据。 */
 export class ResourceStore {
   private opened?: Promise<IDBDatabase>;
+  private pending: Pending[] = [];
+  private timer?: number;
   private disabled = false;
   private closed = false;
 
@@ -133,9 +144,8 @@ export class ResourceStore {
     if (
       !item ||
       item.key !== key ||
-      !(item.content instanceof Blob) ||
       !item.size ||
-      item.size !== item.content.size ||
+      item.size !== length(item.content) ||
       item.size > budget[kind].item ||
       !Number.isSafeInteger(item.time) ||
       item.time > Date.now() ||
@@ -143,7 +153,7 @@ export class ResourceStore {
     )
       return;
     try {
-      const bytes = new Uint8Array(await item.content.arrayBuffer());
+      const bytes = new Uint8Array(item.content instanceof Blob ? await item.content.arrayBuffer() : item.content);
       if ((await digest(bytes)) !== item.digest) return;
       signal.throwIfAborted();
       return { bytes, digest: item.digest };
@@ -152,11 +162,61 @@ export class ResourceStore {
     }
   }
 
-  async put(kind: Kind, role: Role, identifier: string, signal: Cancellation, content: Blob, hash: string) {
-    const { size } = content;
-    const limits = budget[kind];
-    if (!size || size > limits.item || this.disabled) return;
+  async put(
+    kind: Kind,
+    role: Role,
+    identifier: string,
+    signal: AbortSignal,
+    content: Stored['content'],
+    hash: string,
+  ) {
+    signal.throwIfAborted();
+    const size = length(content);
+    if (!size || size > budget[kind].item || !this.writable) return;
     const key = [revision, this.trusted, role, identifier].join('|');
+    const item = { key, size, content, digest: hash };
+    if (kind !== 'portrait' || size > smallPortrait) return this.save(kind, role, signal, [item]);
+    // 相邻到达的小图共用一次用量查询和提交。仍等到事务完成才返回，重载可立即命中。
+    await new Promise<void>((finish) => {
+      this.pending.push({ item, signal, finish });
+      if (this.pending.length >= 24) this.flush();
+      else this.timer ??= setTimeout(() => this.flush(), 6);
+    });
+    signal.throwIfAborted();
+  }
+
+  private flush() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    const group = this.pending;
+    this.pending = [];
+    const done = this.portraits(group);
+    for (const { finish } of group) finish(done);
+  }
+
+  private async portraits(group: Pending[]) {
+    while (this.writable && group.length) {
+      const signals = group.map((entry) => entry.signal);
+      const signal = AbortSignal.any(signals);
+      inherit(signal, signals);
+      try {
+        await this.save(
+          'portrait',
+          'LCU',
+          signal,
+          group.map((entry) => entry.item),
+        );
+        return;
+      } catch (error) {
+        if (!signal.aborted) throw error;
+        // 一项被取消会回滚整个事务。仅提交仍有读者的条目，无需重新请求网络。
+        group = group.filter((entry) => !entry.signal.aborted);
+      }
+    }
+  }
+
+  private async save(kind: Kind, role: Role, signal: Cancellation, entries: Entry[]) {
+    const limits = budget[kind];
     await this.use(signal, role, (db) =>
       transaction<void>(db, [kind, 'usage'], 'readwrite', signal, (tx) => {
         const usage = tx.objectStore('usage');
@@ -165,10 +225,18 @@ export class ResourceStore {
         const save = () => {
           const time = Date.now();
           const items: Meta[] = request.result ?? [];
-          let bytes = size;
-          const keep = [{ key, size, time }];
+          let bytes = 0;
+          const keep: Meta[] = [];
+          const added = new Set<string>();
+          for (const entry of entries) {
+            if (added.has(entry.key)) continue;
+            added.add(entry.key);
+            bytes += entry.size;
+            keep.push({ key: entry.key, size: entry.size, time });
+            store.put({ ...entry, time } satisfies Stored, entry.key);
+          }
           for (const entry of items) {
-            if (entry.key === key) continue;
+            if (added.has(entry.key)) continue;
             if (entry.time + age < time || keep.length >= limits.count || bytes + entry.size > limits.size)
               store.delete(entry.key);
             else {
@@ -176,7 +244,6 @@ export class ResourceStore {
               keep.push(entry);
             }
           }
-          store.put({ ...keep[0], content, digest: hash } satisfies Stored, key);
           usage.put(keep, kind);
         };
         request.onsuccess = () => {
@@ -193,6 +260,7 @@ export class ResourceStore {
 
   close() {
     this.closed = true;
+    this.flush();
     void this.opened?.then(
       (db) => db.close(),
       () => {},

@@ -3,7 +3,7 @@ import type { Catalog } from './game/catalog';
 import { portrait } from './game/art';
 import { ReadCache } from './reads';
 import { cacheNotice } from './cdn/feedback';
-import { digest, type ResourceStore } from './cdn/storage';
+import { digest, smallPortrait, type ResourceStore } from './cdn/storage';
 import { failure } from './cdn/transport';
 
 type Portrait = TrackScope & { offline?: boolean; state?: 'default' | 'active' };
@@ -67,11 +67,12 @@ export class Portraits {
         shared.throwIfAborted();
         if (bytes.length && this.storage.writable) {
           const copy = new Uint8Array(bytes);
-          await this.storage.put('portrait', 'LCU', key, shared, new Blob([copy]), await digest(copy));
+          const content = copy.length <= smallPortrait ? copy.buffer : new Blob([copy]);
+          await this.storage.put('portrait', 'LCU', key, shared, content, await digest(copy));
         }
         return bytes;
       },
-      (bytes) => bytes.length <= 96 * 1024,
+      (bytes) => bytes.length <= smallPortrait,
     );
     signal.throwIfAborted();
     return new Uint8Array(result);

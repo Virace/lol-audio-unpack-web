@@ -1,6 +1,7 @@
 import ReaderWorker from './reader-worker.ts?worker';
 import type { Command, Index, Open, Prefetch, Read, Reply } from './reader-worker';
 import { failure, type Role } from './transport';
+import { smallPortrait } from './storage';
 import { listener, ongoing, stoppedBy, type Sample } from './feedback';
 import { GameFiles, plugin } from '../game/files';
 import { batchOf } from '../reads';
@@ -28,7 +29,7 @@ export class Reader {
   async read(read: Read, signal?: AbortSignal) {
     // 后台读只占部分窗口。前台到达后先停止派发新的后台请求，不打断已共享的区间。
     const low = listener(signal)?.background;
-    const limit = this.role === 'GAME' ? 2 : low === 'portrait' && read.length <= 96 * 1024 ? 24 : 6;
+    const limit = this.role === 'GAME' ? 2 : low === 'portrait' && read.length <= smallPortrait ? 24 : 6;
     if (low && (this.foreground || this.background >= limit)) {
       await new Promise<void>((resolve, reject) => {
         signal?.throwIfAborted();
