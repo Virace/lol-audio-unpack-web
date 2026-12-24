@@ -1,3 +1,5 @@
+import type { Transfer } from './transfer';
+
 // 部分版本分片会在收到 206 后继续传输十几秒。预算覆盖请求、正文和退避。
 export const timeoutMs = 25_000;
 export const retry = { attempts: 3, baseDelayMs: 250, budgetMs: 60_000 };
@@ -46,8 +48,9 @@ function wait(ms: number, signal: AbortSignal) {
 
 // 只包住一次清单 GET，文件、RMAN 解析和 BundleSource 均不经过这里。
 export async function fetchManifest(
-  read: (signal: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>,
+  read: (signal: AbortSignal, transfer?: Transfer) => Promise<Uint8Array<ArrayBuffer>>,
   signal: AbortSignal,
+  observe?: (attempt: number) => Transfer,
 ) {
   const end = performance.now() + retry.budgetMs;
   for (let attempt = 1; ; attempt++) {
@@ -57,12 +60,15 @@ export async function fetchManifest(
     const timer = new AbortController();
     const timeout = setTimeout(() => timer.abort(), Math.min(timeoutMs, remaining));
     let ms: number;
+    const transfer = observe?.(attempt);
     try {
-      const result = await read(AbortSignal.any([signal, timer.signal]));
+      const result = await read(AbortSignal.any([signal, timer.signal]), transfer);
       signal.throwIfAborted();
       if (timer.signal.aborted || performance.now() > end) throw new Interrupted('timeout');
+      transfer?.finish('success');
       return result;
     } catch (cause) {
+      if (signal.aborted) transfer?.finish('cancelled', 'cancelled');
       signal.throwIfAborted();
       let error: Interrupted;
       if (timer.signal.aborted || (cause instanceof DOMException && cause.name === 'TimeoutError'))
@@ -70,9 +76,14 @@ export async function fetchManifest(
       else if (cause instanceof Interrupted) error = cause;
       else if (cause instanceof TypeError || (cause instanceof DOMException && cause.name === 'NetworkError'))
         error = new Interrupted('network_error');
-      else throw cause;
+      else {
+        transfer?.finish('failed');
+        throw cause;
+      }
       ms = delay(attempt, error.after);
-      if (attempt >= retry.attempts || performance.now() + ms >= end) throw error;
+      const stop = attempt >= retry.attempts || performance.now() + ms >= end;
+      transfer?.finish(stop ? 'failed' : 'retry', error.code);
+      if (stop) throw error;
     } finally {
       clearTimeout(timeout);
     }

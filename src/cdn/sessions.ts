@@ -1,7 +1,9 @@
 import type { CallContext, Cancellation, ManifestChoice, ManifestInput, ManifestPair } from '../../contract/v1';
-import { Readers, type Shared } from '../reads';
+import { Readers, readSignal, type Shared } from '../reads';
 import { ManifestFiles, Reader, type Source } from './reader';
-import { downloadManifest, failure, validate, type Part, type Role } from './transport';
+import { base, downloadManifest, failure, validate, type Part, type Role } from './transport';
+import { cacheNotice, stopReading } from './feedback';
+import { digest, ResourceStore } from './storage';
 
 // 仅作候选，实际版本和配音必须通过检测取得。握手不查询版本服务。
 const manifests = [
@@ -15,14 +17,9 @@ const pairs: ManifestPair[] = [
 ];
 export const candidates = { manifests, pairs };
 
-type Session = { choice: ManifestChoice; files: ManifestFiles };
-type Loaded = Source & { keys: Set<string>; users: number };
+type Session = { choice: ManifestChoice; files: ManifestFiles; portraitKey?: string };
+type Loaded = Source & { keys: Set<string>; users: number; digest: string; pending?: Blob };
 type Pending = Shared<Loaded>;
-
-async function fileKey(bundles: string, raw: Uint8Array<ArrayBuffer>) {
-  const digest = await crypto.subtle.digest('SHA-256', raw);
-  return bundles + 'file/' + new Uint8Array(digest).join('.');
-}
 
 function patch(version: string) {
   return version
@@ -84,21 +81,28 @@ class Indexes {
     }
   }
 
-  private async index(raw: Uint8Array<ArrayBuffer>, bundles: string, signal: Cancellation, expected?: string) {
+  private async index(
+    raw: Uint8Array<ArrayBuffer>,
+    bundles: string,
+    signal: Cancellation,
+    expected?: string,
+    knownDigest?: string,
+  ) {
     signal.throwIfAborted();
     // 只在实际字节与官方响应相同后才合并两种入口。文件头的 ID 本身不能证明来源。
-    const digest = await fileKey(bundles, raw);
+    const hash = knownDigest ?? (await digest(raw));
+    const key = bundles + 'file/' + hash;
     signal.throwIfAborted();
     if (this.closed) throw failure('expired');
-    const existing = this.cached(digest);
+    const existing = this.cached(key);
     if (existing) return existing;
-    return share(this.opening, digest, signal, async (shared) => {
+    return share(this.opening, key, signal, async (shared) => {
       this.makeRoom();
       const reader = new Reader(this.role);
       try {
         const index = await reader.open({ raw, expected, bundles }, shared);
         shared.throwIfAborted();
-        const source = { reader, index, keys: new Set([digest]), users: 0 };
+        const source: Loaded = { reader, index, keys: new Set([key]), users: 0, digest: hash };
         this.loaded.add(source);
         return source;
       } catch (error) {
@@ -108,20 +112,41 @@ class Indexes {
     });
   }
 
-  resolve(input: Part, bundles: string, signal: Cancellation) {
+  resolve(input: Part, bundles: string, signal: Cancellation, storage?: ResourceStore) {
     if (input.file) return this.index(input.file, bundles, signal);
     const key = bundles + input.id;
-    return (
-      this.cached(key) ??
-      share(this.downloads, key, signal, async (shared) => {
-        const raw = await downloadManifest(input.id, shared);
-        const source = await this.index(raw, bundles, shared, input.id);
-        // 索引也可能最先由文件打开，仍需独立核对每次官方请求的 ID。
-        if (source.index.manifest_id !== input.id) throw failure('invalid');
-        source.keys.add(key);
-        return source;
-      })
-    );
+    const current = this.cached(key);
+    if (current) {
+      cacheNotice(signal, this.role);
+      return current;
+    }
+    return share(this.downloads, key, signal, async (shared) => {
+      // 先让 share 注册实际订阅者，再报告存储或网络事件。
+      await Promise.resolve();
+      shared.throwIfAborted();
+      const cached = await storage?.get('manifest', this.role, input.id, shared);
+      if (cached) {
+        try {
+          const source = await this.index(cached.bytes, bundles, shared, input.id, cached.digest);
+          if (source.index.manifest_id !== input.id) throw failure('invalid');
+          source.keys.add(key);
+          cacheNotice(shared, this.role, 'persistent');
+          return source;
+        } catch (error) {
+          // 仅修复本地坏副本。版本检查所需的 Bundle 读取失败仍遵循原有重试预算。
+          shared.throwIfAborted();
+          if ((error as ReturnType<typeof failure>)?.error_code !== 'invalid') throw error;
+        }
+      }
+      const raw = await downloadManifest(input.id, this.role, shared);
+      const copy = storage?.writable ? new Blob([raw]) : undefined;
+      const source = await this.index(raw, bundles, shared, input.id);
+      // 索引也可能最先由文件打开，仍需独立核对每次官方请求的 ID。
+      if (source.index.manifest_id !== input.id) throw failure('invalid');
+      source.keys.add(key);
+      if (copy) source.pending = copy;
+      return source;
+    });
   }
 
   close() {
@@ -136,6 +161,7 @@ class Indexes {
 }
 
 export class Manifests {
+  readonly storage = new ResourceStore(base);
   private sessions = new Map<string, Session>();
   private indexes = {
     GAME: new Indexes('GAME', (source) => this.protectedSource(source)),
@@ -152,9 +178,9 @@ export class Manifests {
     return false;
   }
 
-  private combine(game: Source, lcu?: Source) {
+  private combine(game: Source, lcu?: Source): Session {
     for (const session of this.sessions.values()) {
-      if (session.files.game === game && session.files.lcu === lcu) return session.choice;
+      if (session.files.game === game && session.files.lcu === lcu) return session;
     }
     const files = new ManifestFiles(game, lcu);
     if (files.closed) throw failure('expired');
@@ -163,8 +189,9 @@ export class Manifests {
     const locale = ['zh_CN', 'en_US'].find((code) => locales.includes(code)) ?? locales[0];
     const choice: ManifestChoice = { manifest_id, version, locales, locale, source_ref: crypto.randomUUID() };
     if (lcu) choice.lcu = { manifest_id: lcu.index.manifest_id, version: lcu.index.version };
-    this.sessions.set(choice.source_ref, { choice, files });
-    return choice;
+    const session = { choice, files };
+    this.sessions.set(choice.source_ref, session);
+    return session;
   }
 
   async inspect(value: ManifestInput, { signal, language }: CallContext) {
@@ -177,14 +204,15 @@ export class Manifests {
       throw failure('invalid', language, (error as ReturnType<typeof failure>).role);
     }
     const { game, lcu, bundles } = input;
+    const storage = value.bundle_url === undefined && game.id && (!lcu || lcu.id) ? this.storage : undefined;
     const controller = new AbortController();
-    const cancel = () => controller.abort();
-    signal.addEventListener('abort', cancel, { once: true });
+    const pair = readSignal(signal as AbortSignal, controller.signal);
+    const cancel = () => stopReading(controller);
     const held: Loaded[] = [];
     const resolve = async (role: Role, part: Part) => {
       try {
-        const source = await this.indexes[role].resolve(part, bundles, controller.signal);
-        controller.signal.throwIfAborted();
+        const source = await this.indexes[role].resolve(part, bundles, pair, storage);
+        pair.throwIfAborted();
         source.users++;
         held.push(source);
         return source;
@@ -209,12 +237,31 @@ export class Manifests {
             : '请选择两份不同且游戏主次版本一致的 GAME 和 LCU 清单。';
         throw Object.assign(new Error(error), { error_code: 'invalid', error });
       }
-      return structuredClone(this.combine(audio, data));
+      const session = this.combine(audio, data);
+      if (storage) {
+        // 两个角色及版本都通过后，才保存从默认地址实际取得的 RMAN。文件不参与写入。
+        await Promise.all(
+          held.map(async (source) => {
+            if (source.pending)
+              await storage.put(
+                'manifest',
+                source.reader.role,
+                source.index.manifest_id,
+                pair,
+                source.pending,
+                source.digest,
+              );
+          }),
+        );
+        pair.throwIfAborted();
+        if (this.closed || session.files.closed) throw failure('expired', language);
+      }
+      session.portraitKey = storage && data ? data.index.manifest_id + '.' + data.digest : undefined;
+      return structuredClone(session.choice);
     } finally {
       // 任何一侧失败都取消另一侧尚未完成的等待，其他请求仍可继续使用共享读取。
       cancel();
-      signal.removeEventListener('abort', cancel);
-      for (const source of held) source.users--;
+      for (const source of held) if (--source.users === 0) source.pending = undefined;
       for (const [ref, { files }] of this.sessions) if (files.closed) this.sessions.delete(ref);
     }
   }
@@ -229,6 +276,7 @@ export class Manifests {
     this.closed = true;
     this.indexes.GAME.close();
     this.indexes.LCU.close();
+    this.storage.close();
     this.sessions.clear();
   }
 }

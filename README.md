@@ -50,9 +50,9 @@ aube run build
 
 ## 接入工作台
 
-后端提供 API 1.3，资源格式 1，最低工作台 1.1.0。部分交付和进度需要按[下载能力](#浏览器下载反馈)协商。双清单需要支持 [`riotCdn.pairs`](../lol-audio-unpack-workbench/contract/v1/riot-cdn.md) 的工作台构建，本地已核对 `9a6cce4`。只识别 `riotCdn.manifests` 的旧构建仍可使用 API 1.1 的单 GAME 输入。目录调用沿用 API 1.0。站点的跨域策略与配对检查见[发行说明](RELEASING.md#本地配对验收)。
+后端提供 API 1.3，资源格式 1，最低工作台 1.1.0。[来源准备和读取反馈](#来源准备和读取反馈)、[下载能力](#浏览器下载反馈)分别按握手协商。双清单需要支持 [`riotCdn.pairs`](../lol-audio-unpack-workbench/contract/v1/riot-cdn.md) 的工作台构建。只识别 `riotCdn.manifests` 的旧构建仍可使用 API 1.1 的单 GAME 输入。目录调用沿用 API 1.0。站点的跨域策略与配对检查见[发行说明](RELEASING.md#本地配对验收)。
 
-本仓的[七份类型快照](contract/v1/index.ts)仅参与类型检查。升级时按工作台发行清单核对同一份 `-contract.zip` 和文件摘要，同步 `contract/v1/` 下的 `index.ts`、`operations.ts`、`playback.ts`、`delivery.ts` 和三份 `wire-*.ts`。使用 [LAU 资源生成器](../../Python/lol-audio-unpack/lol_audio_unpack/web/resources.py) 的完整输出，保留原修订。需要生成时在 **LAU 主仓** 运行，输出文件须尚不存在。
+本仓的[八份类型快照](contract/v1/index.ts)仅参与类型检查。升级时按工作台发行清单核对同一份 `-contract.zip` 和文件摘要，同步 `contract/v1/` 下的 `index.ts`、`operations.ts`、`playback.ts`、`delivery.ts`、[`reading.ts`](contract/v1/reading.ts) 和三份 `wire-*.ts`。使用 [LAU 资源生成器](../../Python/lol-audio-unpack/lol_audio_unpack/web/resources.py) 的完整输出，保留原修订。需要生成时在 **LAU 主仓** 运行，输出文件须尚不存在。
 
 ~~~powershell
 uv run --locked python -B -m lol_audio_unpack.web.resources --output lau-resources-v1.json
@@ -74,6 +74,15 @@ await workbench.ready;
 
 每次挂载使用独立实例。启动握手只返回身份、能力和资料，不申请目录权限或访问 Riot。
 
+### 来源准备和读取反馈
+
+按[工作台 v1 约定](../lol-audio-unpack-workbench/contract/v1/reading.md)检查 `capabilities.features`。旧调用仍可直接 `open(input, ctx)`，每次操作使用新的 `request_id`。
+
+- 有 `prepareSource` 时，选好只读目录或检测完清单后，调用 [`prepareSource(input, ctx)`](src/sources.ts) 取得 `{ preparation, source }`。候选只提供名单与图标。用 `preparedPortrait({ preparation, champion }, ctx)` 逐张取图，地图传 `{ preparation, map, state }`。合法缺图返回空数据。读取失败、图片损坏和取消分别报告，损坏用 `image_invalid`。
+- 提交时使用同一份来源和配音，调用 `open(input, { ...ctx, preparation })`。目录会重新核对已用文件的读权限、大小和修改时间。成功后一次切换来源、试听与媒体授权。提交前取消、失败或替换候选时，原工作台仍可用。提前进入后允许继续取候选图标，完成后调用 `discardPreparation({ preparation }, ctx)` 释放标识，可重复调用。准备标识空闲五分钟失效，释放或过期不关闭已提交来源。
+- 有 `readProgress` 时，`ctx.onReadProgress` 回报等待、读取、处理、重试和缓存命中。序号按调用递增。`received_bytes` 只累加实际读取的响应正文，含重传。并行操作按 `execution_id` 和 `execution_bytes` 统计一次物理尝试，共享读者不重复加流量。终态以业务回执、异常或取消为准。下载流程仍独立使用 `onProgress`。
+- `ctx.onReadTrace` 可接收每次尝试的角色、公开 Bundle 编号、闭区间、字节数、状态和结果。没有响应头时省略状态。取消区分调用者、来源变化与关闭。后端不保留诊断历史，也不往回调写入私有地址、路径或原始异常。
+
 ### Riot CDN
 
 在“Riot CDN”里选版本，点“检测可用性”，选配音，再确认进入。首次可用时优先简体中文。随包候选取自 [EUW1 Windows 清单快照](https://github.com/Morilli/riot-manifests/tree/6f3882ccb145a6ac5fafee2dd53d241276ff95e4/LoL/EUW1/windows)，由后端逐份核对，可能被上游下架。同一游戏版本可以有多个组合。
@@ -88,9 +97,13 @@ await workbench.ready;
 - [检测](src/cdn/reader-worker.ts)分别核对 RMAN 头、请求 ID、角色和内容。GAME 读取根目录 `content-metadata.json`，缺文件才查游戏程序版本。LCU 核对 `LeagueClient.exe` 和 `Plugins/rcp-be-lol-game-data`，读取客户端版本。两份清单的游戏主次版本须一致。指定 LCU 后若校验失败，需修正或主动留空再检测。
 - [会话](src/cdn/sessions.ts)接受 `inspectManifest({ game, lcu }, ctx)`，两侧各传 `{ manifest_id }` 或 `{ file }`。只用 GAME 时直接传 `inspectManifest({ manifest_id }, ctx)` 或 `inspectManifest({ file }, ctx)`。两种模式都可在顶层指定 `bundle_url`。配对回执在 GAME 的完整版本、ID、配音和 `source_ref` 之外提供 `lcu` 的完整版本与 ID。`open({ kind: 'cdn', source_ref, locale }, ctx)` 成功后才切源。换配音沿用引用，重新取得 `source_stamp`。检测、取消或打开失败保留当前来源。工作台按站点记录成功打开的 ID 组合。
 - 索引按角色、清单内容和 Bundle 目录隔离。同侧按 ID 合并下载，文件与在线清单核对字节摘要后才共享索引。每个角色最多保留两份索引，空闲引用过期时重新检测。更换任一侧会得到不同的组合引用。
-- 同一清单来源和配音下，独立音频筛选最多缓存四位英雄的判定。换源、换配音或关闭时清空。远端装备列表先查图标目录，工作台实际请求时再读取和验证 PNG。多次请求同一项时，最后一位等待者取消才会中止共享读取。
+- 同一清单组合内，最多保留三种资料语言的已核实名单和地图索引。英雄详情和原画共用同一资料语言的索引。独立音频核对按本次来源、配音和英雄共享，不随皮肤切换重算。只保留最近四位英雄的完整结果，进行中的任务独立管理。媒体位置仍逐一核对皮肤、范围和凭据。远端装备列表先查图标目录，工作台实际请求时再读取和验证 PNG。
 - [网络读取](src/cdn/transport.ts)默认使用 `https://lol.secure.dyn.riotcdn.net/channels/public/`。自定义 Bundle 目录仅接受该地址下的 `bundles/` 或 `https://lol.dyn.riotcdn.net/channels/public/bundles/`，不带凭据、查询和片段，不跟随重定向。分片须返回 206，检查可见的范围头、长度和内容，拒绝整包 200。每份索引的分片缓存上限为 16 MiB，关闭挂载释放 Worker。
 - [清单 GET](src/cdn/retry.ts) 由 Web 执行有限重试，物理 Bundle 区间只由 [RiotManifest](src/cdn/reader-worker.ts) 执行。每次读取含首次最多尝试 3 次，单次 25 秒，含退避总计 60 秒。网络中断、超时、短读、429 和 500/502/503/504 可重试，退避带抖动，并考虑可见的 `Retry-After`。404/410、错误范围、来源或内容校验失败直接停止。清单按可见长度或传输错误识别短读，已完整收到但无法解析的 RMAN 直接报错。共享读取只用一份预算，最后一个等待者退出时取消。已耗尽的分片只影响本次交付中依赖它的目标。
+
+**刷新和存储。** 支持自动恢复的工作台在握手后按上次成功的默认地址、GAME 和可选 LCU ID、配音重新检测，再准备并提交。可以取消恢复。文件和自定义地址需再次确认。会话引用、准备标识和位置凭据只在当前挂载有效。
+
+默认地址的纯 ID 输入可以使用本站 [IndexedDB 缓存](src/cdn/storage.ts)。RMAN 按角色和 ID 隔离，最多 8 份、96 MiB。图标按 LCU 内容身份、对象和状态隔离，最多 800 份、24 MiB。两类副本写入 14 天后失效，受信任的地址和格式修订参与隔离。读取时核对摘要，清单仍须解析并核对角色、版本和配音。过期或损坏时仅重取对应副本。存储被拒或容量不足时以 `storage: 'memory'` 提示。用户提供的清单文件、自定义地址、Bundle 及游戏音频不写入该缓存，清除站点数据也会清除副本。
 
 ### 本机目录
 
@@ -112,7 +125,7 @@ await workbench.ready;
 - [媒体目录](src/game/listing.ts)按声明范围绑定位置。调用 `media` 时传 `with_events: true` 可同时取得事件。默认先返回媒体，随后用同一范围调用 `extensions.relations`，只合并 `stamp` 相同的结果。[事件分类与关联对象](docs/event-semantics.md)保留原始声明、控制动作和播放目标。TFT 沿用原 Web 标签，未加载详细语义增强。
 - 多皮肤用 `skin_ids` 传序号。两种模式一起看时，先用 `extensions.skinFamily` 取得关联，再用 `extensions.familyMedia` 传两侧各自的序号数组。返回顺序为普通、经典，均带事件。共用分组 `audio_group` 只在这次联合查询内有效。试听和下载仍传所选一侧的范围、`stamp`、媒体 ID 和完整来源。
 - `extensions.parameters` 按当前目录凭据探测 1 至 16 个位置，逐项返回时长、声道、采样率和解码器默认输出格式或错误。按需读取可见行的完整原件，不生成 WAV 或自动入库。资料语言和探测结果不改变下载文件名。
-- [试听](src/audio/preview.ts)支持波形、跳播、调速和 A/B 区间循环。可在“设置 → 播放器”开启区间控件。浏览器需支持 WebAssembly 异常处理。保存无需先试听，播放进度、音量和区间不裁剪或改变文件。
+- [试听](src/audio/preview.ts)支持波形、跳播、调速和 A/B 区间循环。可在“设置 → 播放器”开启区间控件。浏览器需支持 WebAssembly 异常处理。若浏览器未允许起播，状态为 `blocked`。手动点播放可在同一会话沿用已读取的原件，不会自动重试。保存无需先试听，播放进度、音量和区间不裁剪或改变文件。
 - 切换对象后仍能从“仅看已选”复核同一会话的选择。[位置凭据](src/game/selection.ts)绑定当前来源、配音和查询范围。重新打开目录、换配音或关闭后失效。勾选不写入站点存储。
 - [直接下载](src/delivery/download.ts)支持 `wem`（按原容器保留 WEM 或大厅 Ogg）、`wav` 和 `both`。WAV 忽略循环，可选 PCM16、PCM24、PCM32、Float32 和自动。片段只允许下载原件。单次读取和解压上限为 256 MiB，单件 WAV 的 PCM 上限为 512 MiB。
 - 单条可用台词命名，游戏专名和动作标签可分别选语言。分目录时可按类型或事件分组。多文件或含目录时自动打包，单文件也可选 ZIP。`previewDelivery` 和 `deliver` 共用[路径规则](src/delivery/names.ts)和独有筛选。已核实的共用位置才会被排除。ZIP 使用 `fflate@0.8.4` 逐项存储，浏览器仍需容纳整个包。

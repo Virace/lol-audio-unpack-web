@@ -1,5 +1,7 @@
 import type { Details, Entry, Language, Localized, NameLocales, Subject } from '../../contract/v1';
-import { cached, type Shared } from '../reads';
+import { ReadCache } from '../reads';
+import { UnverifiedAsset } from './archives';
+import type { GameFiles } from './files';
 
 type RecordId = { id: number; contentId?: string };
 type Hero = RecordId & { alias: string; name: string; description: string };
@@ -16,17 +18,21 @@ export type Skin = Linked & {
   chromaPath?: string;
 };
 type Spell = { spellKey: string; name: string; abilityIconPath?: string };
-export type Data = Hero & Linked & { skins: Skin[]; spells: Spell[]; passive?: Spell };
+type Data = Hero & Linked & { skins: Skin[]; spells: Spell[]; passive?: Spell };
 type Read = <T>(language: string, path: string, signal?: AbortSignal) => Promise<T>;
 type Text = { name: string; title?: string };
-type Profile = { details: Details; lines: Map<number, number[]>; skins: ReturnType<typeof indexDetails>['skins'] };
+type Indexed = ReturnType<typeof indexDetails>;
+type Profile = { details: Details; lines: Map<number, number[]>; skins: Indexed['skins'] };
+type Mode = { isDefault: boolean; gameModeName: string; assets?: Record<string, string> };
+export type MapModes = Map<number, Pick<Mode, 'gameModeName' | 'assets'>>;
 type Table = {
   language: string;
   heroes: Map<number, Hero>;
   maps: Map<number, MapName>;
-  modes: Map<number, string>;
-  lines?: Promise<Map<number, Text>>;
+  modes?: MapModes;
 };
+// 同一份通过校验的 CDN 清单可以切换配音。这里仅保留字段索引，不引用目录、工具或未完成的加载。
+const tables = new WeakMap<GameFiles, Map<string, Table>>();
 
 export function unique<T extends RecordId>(rows: T[]) {
   const result = new Map<number, T>();
@@ -53,9 +59,9 @@ function heroName(hero: Hero, language: string): Text {
   return language === 'zh_CN' && description ? { name: description, title: name } : { name, title: description };
 }
 
-export function indexDetails(data: Data, hero: Hero) {
+function indexDetails(data: Data, hero: Hero) {
   if (!matches(hero, data) || data.alias.toLowerCase() !== hero.alias.toLowerCase())
-    throw new Error('皮肤详情和英雄名单不一致。');
+    throw new UnverifiedAsset('皮肤详情和英雄名单不一致。');
   const skins = new Map<number, { row: Skin; parent?: number }>();
   function add(row: Skin, parent?: number) {
     const number = row.id - hero.id * 1000;
@@ -79,7 +85,8 @@ export function indexDetails(data: Data, hero: Hero) {
     seen.add(key);
   }
   if (data.passive?.name) spells.set('P', data.passive);
-  return { skins, spells };
+  const { contentId, relatedPrimeItemId, relatedPrimeContentId } = data;
+  return { skins, spells, contentId, relatedPrimeItemId, relatedPrimeContentId };
 }
 
 // 可选资料不存在时保留原文。远端区间读取失败时不能把临时故障缓存成缺少译名。
@@ -88,19 +95,25 @@ export function optional(error: unknown) {
   return undefined;
 }
 
-async function table(read: Read, language: string): Promise<Table> {
-  type Mode = { isDefault: boolean; gameModeName: string };
-  const [heroes, maps, groups] = await Promise.all([
-    read<Hero[]>(language, 'champion-summary').then(unique),
-    read<MapName[]>(language, 'maps').then(unique).catch(optional),
-    read<Record<string, Mode[]>>(language, 'map-assets/map-assets').catch(optional),
-  ]);
-  const modes = new Map<number, string>();
-  for (const [id, rows] of Object.entries(groups ?? {})) {
-    if (!Array.isArray(rows)) continue;
+export async function mapModes(read: Read, language: string, signal?: AbortSignal) {
+  const groups = await read<Record<string, Mode[]>>(language, 'map-assets/map-assets', signal);
+  const modes: MapModes = new Map();
+  for (const [id, rows] of Object.entries(groups)) {
+    if (!Array.isArray(rows) || String(Number(id)) !== id) continue;
     const choices = rows.filter((row) => row?.isDefault === true);
-    if (choices.length === 1 && choices[0].gameModeName) modes.set(Number(id), choices[0].gameModeName);
+    if (choices.length !== 1) continue;
+    const { gameModeName, assets } = choices[0];
+    modes.set(Number(id), { gameModeName, assets: language === 'default' ? assets : undefined });
   }
+  return modes;
+}
+
+async function table(read: Read, language: string, signal?: AbortSignal): Promise<Table> {
+  const [heroes, maps, modes] = await Promise.all([
+    read<Hero[]>(language, 'champion-summary', signal).then(unique),
+    read<MapName[]>(language, 'maps', signal).then(unique).catch(optional),
+    mapModes(read, language, signal).catch(optional),
+  ]);
   return { language, heroes, maps: maps ?? new Map(), modes };
 }
 
@@ -109,23 +122,41 @@ const locale = (language: string) => (language === 'default' ? 'en_US' : languag
 /** 每次打开来源重建。只用本次安装中核实过的对应记录补译名，原始语言决定对象身份。 */
 export class Names {
   private translations = new Map<Language, Table>();
-  private profiles = new Map<number, Shared<Profile>>();
+  private profiles = new ReadCache<number, Profile>(16);
+  private indexed = new ReadCache<string, Indexed>(48);
+  private lines = new ReadCache<string, Map<number, Text>>(3);
   private numbers = new Map<number, number[]>();
 
   private constructor(
     private read: Read,
     readonly source: Table,
+    private remote: boolean,
   ) {}
 
-  static async open(read: Read, language: string, available: (language: string) => boolean) {
-    const primary = table(read, language).then((source) => new Names(read, source));
+  static async open(
+    read: Read,
+    language: string,
+    hasSummary: (language: string) => Promise<boolean>,
+    files: GameFiles,
+    signal?: AbortSignal,
+  ) {
+    const saved = files.remote ? tables.get(files) : undefined;
+    // 独立的语言包同时开目录。缺少主名单时仍可退回文件名，译名不决定目标身份。
+    const load = async (name: string) =>
+      saved?.get(name) ?? ((await hasSummary(name)) ? table(read, name, signal) : undefined);
+    const primary = load(language).then((source) => source && new Names(read, source, files.remote));
     const translate = async (options: string[]) => {
       for (const option of options) {
-        if (!available(option)) continue;
         const [names, extra] = await Promise.all([
           primary,
-          option !== language ? table(read, option).catch(optional) : undefined,
+          option !== language
+            ? load(option).catch(async (error) => {
+                if (await primary) return optional(error);
+                signal?.throwIfAborted();
+              })
+            : undefined,
         ]);
+        if (!names) return;
         const other = option === language ? names.source : extra;
         if (!other || ![...names.source.heroes.values()].some((h) => h.id > 0 && names.translation(h, other)))
           continue;
@@ -137,9 +168,27 @@ export class Names {
       translate(['zh_CN']),
       translate(language.startsWith('en_') ? [language] : ['default', 'en_US']),
     ]);
+    if (!names) return;
     if (zh) names.translations.set('zh', zh);
     if (en) names.translations.set('en', en);
     return names;
+  }
+
+  remember(files: GameFiles) {
+    if (!files.remote) return;
+    const saved = tables.get(files) ?? new Map<string, Table>();
+    for (const entry of [this.source, ...this.translations.values()]) {
+      saved.delete(entry.language);
+      saved.set(entry.language, entry);
+    }
+    while (saved.size > 3) saved.delete(saved.keys().next().value!);
+    tables.set(files, saved);
+  }
+
+  get defaultMaps() {
+    if (!this.remote) return;
+    const english = this.source.language === 'default' ? this.source : this.translations.get('en');
+    if (english?.language === 'default') return english.modes;
   }
 
   locales() {
@@ -152,8 +201,28 @@ export class Names {
     return this.translations.get(lang)?.language;
   }
 
-  async prime(hero: Hero) {
-    const data = await this.read<Data>(this.source.language, 'champions/' + hero.id);
+  // 同一份 default 详情可同时供英文名称和原画使用。各语言单独核对来源英雄和皮肤编号。
+  index(language: string, id: number, signal?: AbortSignal, art = false) {
+    const hero = this.source.heroes.get(id);
+    if (!hero) throw new Error('无法核实英雄资料。');
+    const load = async (shared?: AbortSignal) => {
+      const data = await this.read<Data>(language, 'champions/' + id, shared);
+      return indexDetails(data, hero);
+    };
+    if (!this.remote && !art) return load(signal);
+    return this.indexed.get(language + '/' + id, signal, load);
+  }
+
+  close() {
+    this.profiles.clear();
+    this.indexed.clear();
+    this.lines.clear();
+    this.numbers.clear();
+    this.translations.clear();
+  }
+
+  async prime(hero: Hero, signal?: AbortSignal) {
+    const data = await this.read<Data>(this.source.language, 'champions/' + hero.id, signal);
     if (!hero.contentId || hero.contentId !== data.contentId || data.id !== hero.id || data.alias !== hero.alias)
       return;
     if (data.relatedPrimeItemId === undefined) return;
@@ -167,8 +236,8 @@ export class Names {
   async skinNumbers(id: number, signal?: AbortSignal) {
     let numbers = this.numbers.get(id);
     if (!numbers) {
-      const data = await this.read<Data>(this.source.language, 'champions/' + id, signal);
-      numbers = [...indexDetails(data, this.source.heroes.get(id)!).skins.keys()];
+      const data = await this.index(this.source.language, id, signal);
+      numbers = [...data.skins.keys()];
       this.numbers.set(id, numbers);
     }
     return numbers;
@@ -203,21 +272,20 @@ export class Names {
       name: number ? row?.name || '地图 ' + number : '公共资源',
     };
     if (!number || !row) return entry;
-    const title = this.source.modes.get(number);
+    const title = this.source.modes?.get(number)?.gameModeName;
     if (title && title !== entry.name) entry.title = title;
     entry.localized = {};
     for (const [lang, table] of this.translations) {
       const other = table.maps.get(number);
       if (!matches(row, other) || row.mapStringId !== other.mapStringId || !other.name) continue;
-      const mode = table.modes.get(number);
+      const mode = table.modes?.get(number)?.gameModeName;
       entry.localized[lang] = { name: other.name, ...(mode && mode !== other.name && { title: mode }) };
     }
     return entry;
   }
 
   private async profile(hero: Hero, signal: AbortSignal): Promise<Profile> {
-    const load = async (t: Table) =>
-      indexDetails(await this.read<Data>(t.language, 'champions/' + hero.id, signal), hero);
+    const load = (t: Table) => this.index(t.language, hero.id, signal);
     const primary = load(this.source);
     const translations = [...this.translations].filter(([, table]) => this.translation(hero, table));
     const [main, ...extras] = await Promise.all([
@@ -269,23 +337,23 @@ export class Names {
   }
 
   details(id: number, signal?: AbortSignal) {
-    return cached(this.profiles, id, signal, (shared) => this.profile(this.source.heroes.get(id)!, shared));
+    return this.profiles.get(id, signal, (shared) => this.profile(this.source.heroes.get(id)!, shared));
   }
 
-  private async series(table: Table, ids: number[]) {
+  private async series(table: Table, ids: number[], signal?: AbortSignal) {
     if (!ids.length) return [];
-    table.lines ??= this.read<(Text & RecordId)[]>(table.language, 'skinlines')
-      .then(unique)
-      .catch(() => new Map<number, Text>());
-    const lines = await table.lines;
+    const lines = await this.lines.get(table.language, signal, async (shared) => {
+      const rows = await this.read<(Text & RecordId)[]>(table.language, 'skinlines', shared).catch(optional);
+      return unique(rows ?? []);
+    });
     return ids.flatMap((id) => lines.get(id)?.name || []);
   }
 
-  async subject(entry: Entry, number?: number): Promise<Subject | undefined> {
+  async subject(entry: Entry, number?: number, signal?: AbortSignal): Promise<Subject | undefined> {
     const { name, title, localized } = entry;
     if (number === undefined) return { kind: 'champion', name, title, localized };
     // 事件明确指向主款时，缺失、冲突或只有炫彩均不能改挂到英雄或原皮。
-    const profile = await this.details(entry.number!).catch(() => undefined);
+    const profile = await this.details(entry.number!, signal).catch(optional);
     const skin = profile?.details.skins.find(
       (s) => s.skin === number && profile.skins.get(number)?.parent === undefined,
     );
@@ -300,7 +368,7 @@ export class Names {
           name: translated.name,
           hero: hero.name,
           title: hero.title,
-          series: await this.series(table, ids),
+          series: await this.series(table, ids, signal),
         };
     }
     return {
@@ -309,7 +377,7 @@ export class Names {
       number,
       hero: name,
       title,
-      series: await this.series(this.source, ids),
+      series: await this.series(this.source, ids, signal),
       localized: translations,
     };
   }

@@ -1,19 +1,29 @@
 import type { Cancellation, Details, Entry, Language, Opened, RawTrack, TrackScope } from '../../contract/v1';
+import { ReadCache, readSignal } from '../reads';
+import { stopReading } from '../cdn/feedback';
 import { Archives, type Tools } from './archives';
 import { champs, maps, type GameFiles } from './files';
-import { Names } from './names';
+import { mapModes, type MapModes, Names, optional } from './names';
+import { WadPool } from './wad-pool';
+import { EventCache } from './event-cache';
+import type { BankUnit } from 'league-tools-web';
 
 const assetsRoot = 'plugins/rcp-be-lol-game-data/global/';
 export type Target = { alias: string; id?: number; map?: boolean; prime?: { alias: string; id: number } };
 
 export class Catalog {
-  private assets = new Map<string, Promise<Archives>>();
+  private assets = new Map<string, Archives>();
+  private opening = new ReadCache<string, Archives>(0);
+  private mapData = new ReadCache<string, MapModes>(1);
+  private readonly wads = new WadPool();
+  readonly declarations = new ReadCache<string, BankUnit[]>(256);
+  readonly links = new EventCache();
   private targets = new Map<string, Target>();
   private heroes = new Map<string, Entry>();
   private names?: Names;
   private closed = false;
   private readonly lifetime = new AbortController();
-  private readonly numbered = new Map<string, number[]>();
+  private readonly numbered = new ReadCache<string, number[]>(16);
   source!: Opened;
 
   constructor(
@@ -27,35 +37,56 @@ export class Catalog {
 
   // 窗口契约中的 Cancellation 是来自工作台窗口的 AbortSignal。
   signal(request: Cancellation, ...others: AbortSignal[]) {
-    return AbortSignal.any([this.lifetime.signal, request as AbortSignal, ...others]);
+    return readSignal(this.lifetime.signal, request as AbortSignal, ...others);
   }
 
-  packages(locale: string) {
+  async packages(locale: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     if (this.closed) throw new DOMException('来源已关闭。', 'AbortError');
-    let group = this.assets.get(locale);
-    if (!group) {
+    const active = this.assets.get(locale);
+    if (active) return active;
+    return this.opening.get(locale, signal, async (shared) => {
       const dir = this.files.assets;
       const paths = this.files
         .list(dir)
         .filter((name) => name.toLowerCase().startsWith(locale.toLowerCase() + '-assets'))
         .map((name) => dir + '/' + name);
-      group = Archives.open(this.files, paths, this.tools, this.lifetime.signal).catch((error) => {
-        this.assets.delete(locale);
-        throw error;
-      });
+      const request = this.signal(shared);
+      const group = await Archives.open(this.files, paths, this.tools, request);
+      if (request.aborted) {
+        group.close();
+        request.throwIfAborted();
+      }
       this.assets.set(locale, group);
-    }
-    return group;
+      return group;
+    });
   }
 
   async metadata<T>(locale: string, path: string, signal?: AbortSignal): Promise<T> {
-    const group = await this.packages(locale);
+    const group = await this.packages(locale, signal);
     const hit = group.unique(assetsRoot + locale + '/v1/' + path + '.json');
     if (hit.entry.size > 16 * 1024 ** 2) throw new Error('资料过大 · ' + path);
-    return JSON.parse(new TextDecoder().decode(await group.asset(hit, signal)));
+    const bytes = await group.asset(hit, signal);
+    signal?.throwIfAborted();
+    return JSON.parse(new TextDecoder().decode(bytes));
   }
 
-  async connect(ref: string, preferred: string | undefined, classic: string, check?: () => void) {
+  async mapAssets(id: number, signal: AbortSignal) {
+    const modes =
+      this.names?.defaultMaps ??
+      (await this.mapData.get('default', signal, (shared) =>
+        mapModes(this.metadata.bind(this), 'default', shared),
+      ));
+    return modes.get(id)?.assets;
+  }
+
+  async connect(
+    ref: string,
+    preferred: string | undefined,
+    classic: string,
+    check?: () => void,
+    signal?: AbortSignal,
+  ) {
     const builds = await this.files.versions();
     const locales = this.files.locales();
     if (preferred && !locales.includes(preferred)) throw new Error('客户端未安装指定的音频语言。');
@@ -66,9 +97,12 @@ export class Catalog {
     const available = (language: string) => this.files.has(this.files.assets + '/' + language + '-assets.wad');
     const metadata = available(locale) ? locale : 'default';
     if (available(metadata)) {
-      const group = await this.packages(metadata);
-      if (group.find(assetsRoot + metadata + '/v1/champion-summary.json').length)
-        this.names = await Names.open(this.metadata.bind(this), metadata, available);
+      const hasSummary = async (name: string) => {
+        if (!available(name)) return false;
+        const group = await this.packages(name, signal);
+        return group.find(assetsRoot + name + '/v1/champion-summary.json').length > 0;
+      };
+      this.names = await Names.open(this.metadata.bind(this), metadata, hasSummary, this.files, signal);
     }
     const entries: Entry[] = [];
     if (this.names) {
@@ -87,7 +121,7 @@ export class Catalog {
           const { id, alias } = hero;
           if (id <= 0 || !/^jade_[a-z0-9]+$/i.test(alias) || !this.heroes.size) continue;
           check?.();
-          const prime = await this.names.prime(hero).catch(() => undefined);
+          const prime = await this.names.prime(hero, signal).catch(optional);
           if (!prime || this.heroes.get(prime.alias)?.number !== prime.id) continue;
           if (this.targets.has(alias)) throw new Error('重复的英雄标识 · ' + alias);
           this.targets.set(alias, { id, alias, prime: { alias: prime.alias, id: prime.id } });
@@ -135,6 +169,9 @@ export class Catalog {
       name_locales: this.names?.locales() ?? { source: null },
       entries,
     };
+    signal?.throwIfAborted();
+    check?.();
+    this.names?.remember(this.files);
     return structuredClone(this.source);
   }
 
@@ -169,15 +206,18 @@ export class Catalog {
     return target;
   }
 
-  private async numbers(target: Target, signal?: AbortSignal) {
-    const saved = this.numbered.get(target.alias);
-    if (saved) return saved;
+  private numbers(target: Target, signal?: AbortSignal) {
+    return this.numbered.get(target.alias, signal, (shared) => this.scanNumbers(target, shared));
+  }
+
+  private async scanNumbers(target: Target, signal: AbortSignal) {
     // GAME 没有 LCU 名单。只读主包目录中的 BIN 哈希，不加载每款皮肤的声明或猜测完整 ID。
     const files = await Archives.open(
       this.files,
       [champs + '/' + target.alias + '.wad.client'],
       this.tools,
       signal,
+      this.wads,
     );
     try {
       const prefix = 'data/characters/' + target.alias.toLowerCase() + '/skins/skin';
@@ -186,7 +226,6 @@ export class Catalog {
         if (files.find(prefix + n + '.bin').length) ids.push(n);
       }
       if (ids[0] !== 0) throw new Error('未找到原皮肤声明。');
-      this.numbered.set(target.alias, ids);
       return ids;
     } finally {
       files.close();
@@ -207,16 +246,20 @@ export class Catalog {
     return this.names?.language(lang);
   }
 
+  artProfile(id: number, signal: AbortSignal) {
+    return this.names?.index('default', id, signal, true);
+  }
+
   async skinNumbers(target: Target, signal?: AbortSignal) {
     if (this.names && target.id) return this.names.skinNumbers(target.id, signal);
     if (this.files.remote) return this.numbers(target, signal);
     throw new Error('缺少完整的皮肤名单。');
   }
 
-  async linkedSkins(target: Target) {
+  async linkedSkins(target: Target, signal?: AbortSignal) {
     if (!this.names || !target.prime || !target.id) throw new Error('无法核实经典模式。');
-    const base = await this.names.details(target.prime.id);
-    const variant = await this.names.details(target.id);
+    const base = await this.names.details(target.prime.id, signal);
+    const variant = await this.names.details(target.id, signal);
     const links = new Map<number, number>();
     for (const [number, { row }] of variant.skins) {
       const id = row.relatedPrimeItemId;
@@ -231,9 +274,9 @@ export class Catalog {
     return [...this.heroes.keys()];
   }
 
-  subject(alias: string, number?: number) {
+  subject(alias: string, number?: number, signal?: AbortSignal) {
     const entry = this.heroes.get(alias);
-    return entry && this.names?.subject(entry, number);
+    return entry && this.names?.subject(entry, number, signal);
   }
 
   async archives(target: Target, signal?: AbortSignal) {
@@ -247,7 +290,7 @@ export class Catalog {
       const common = dir + 'Common.' + language + '.wad.client';
       if (this.files.has(common)) paths.push(common);
     }
-    return Archives.open(this.files, paths, this.tools, signal);
+    return Archives.open(this.files, paths, this.tools, signal, this.remote ? this.wads : undefined);
   }
 
   // 已解压的条目可能命中缓存。交付与试听前重新打开原始 WAD，核对版本和读权限。
@@ -255,14 +298,16 @@ export class Catalog {
     await this.files.open(path);
   }
 
-  async lobby(target: Target, warnings: string[]) {
+  async lobby(target: Target, warnings: string[], signal?: AbortSignal) {
     const id = target.id;
     if (!id) {
       warnings.push('缺少英雄编号资料，无法核实大厅音频。');
       return [];
     }
     const lang = this.source.locale === 'en_US' ? 'default' : this.source.locale;
-    const groups = await Promise.all([...new Set(['default', lang])].map((locale) => this.packages(locale)));
+    const groups = await Promise.all(
+      [...new Set(['default', lang])].map((locale) => this.packages(locale, signal)),
+    );
     const parts = [
       ['champion-choose-vo', 'choose'],
       ['champion-ban-vo', 'ban'],
@@ -296,15 +341,18 @@ export class Catalog {
     });
   }
 
-  close() {
+  close(reason: 'source' | 'closed' = 'source') {
     if (this.closed) return;
     this.closed = true;
-    this.lifetime.abort();
-    for (const group of this.assets.values())
-      void group.then(
-        (g) => g.close(),
-        () => {},
-      );
+    stopReading(this.lifetime, reason);
+    this.opening.clear();
+    for (const group of this.assets.values()) group.close();
     this.assets.clear();
+    this.names?.close();
+    this.numbered.clear();
+    this.mapData.clear();
+    this.declarations.clear();
+    this.links.clear();
+    this.wads.close();
   }
 }

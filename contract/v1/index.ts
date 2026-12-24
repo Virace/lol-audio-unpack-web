@@ -16,10 +16,12 @@ import type {
 } from './operations';
 import type { PreviewCapabilities, PreviewInput, PreviewSession } from './playback';
 import type { DeliveryFailure, DeliveryProgress, DeliveryReport } from './delivery';
+import type { PreparedPortraitInput, PreparedSource, ReadProgress, ReadTrace } from './reading';
 
 export type * from './operations';
 export type * from './playback';
 export type * from './delivery';
+export type * from './reading';
 
 export type Language = 'zh' | 'en';
 export interface Cancellation {
@@ -35,10 +37,18 @@ export interface CallContext {
   signal: Cancellation;
   /** 1.3，delivery.progress。仅当前预览或下载有效，不随业务参数跨线程传送。 */
   onProgress?: (event: DeliveryProgress) => void;
+  /** readProgress。只报告本调用的读取，终态以返回值或异常为准。 */
+  onReadProgress?: (event: ReadProgress) => void;
+  /** readProgress。可选的脱敏物理读取记录，与展示进度独立。 */
+  onReadTrace?: (event: ReadTrace) => void;
+  /** prepareSource。仅正式 open 使用，不能写入 OpenInput 或保存到偏好。 */
+  preparation?: string;
 }
 
 export type Feature =
   | 'browserPreferences'
+  | 'readProgress'
+  | 'prepareSource'
   /** @deprecated 早期浏览器提供方可能仍声明此项，工作台忽略该值。 */
   | 'bookmarks'
   | 'profile'
@@ -206,6 +216,10 @@ export interface Backend<Binary = Uint8Array> {
     input: Continuation,
     context: CallContext,
   ): Promise<SourceChoice | DeliveryResult | Authorization>;
+  /** 预备候选名单，保留当前目录和试听。候选句柄仅用于读图、确认或释放。 */
+  prepareSource?(input: OpenInput, context: CallContext): Promise<PreparedSource>;
+  preparedPortrait?(input: PreparedPortraitInput, context: CallContext): Promise<Binary>;
+  discardPreparation?(input: { preparation: string }, context: CallContext): Promise<void>;
   open(input: OpenInput, context: CallContext): Promise<Opened>;
   details(input: TrackScope, context: CallContext): Promise<Details>;
   media(input: MediaQuery, context: CallContext): Promise<Directory | { unchanged: true; stamp: string }>;

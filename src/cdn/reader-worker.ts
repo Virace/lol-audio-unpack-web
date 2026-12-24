@@ -1,7 +1,9 @@
-import { Manifest, ManifestError, fetchBundles, type RangeFile, type Span } from 'riotmanifest';
+import { Manifest, ManifestError, type RangeFile, type ReadOptions, type Span } from 'riotmanifest';
 import type { ManifestEntry } from '../../contract/v1';
-import { fetchRiot, type Failure, type Role } from './transport';
+import type { Failure, Role } from './transport';
 import { retry, timeoutMs, type Notify } from './retry';
+import { BundleFeedback } from './bundle-feedback';
+import type { Sample } from './feedback';
 
 export type Open = { role: Role; raw: Uint8Array<ArrayBuffer>; expected?: string; bundles: string };
 export type Read = { path: string; offset: bigint; length: number };
@@ -10,12 +12,13 @@ export type Index = ManifestEntry & {
   builds: Record<string, string>;
   archives: { name: string; size: bigint }[];
 };
-export type Command = { id: number } & (
+export type Command = { id: number; observe?: boolean } & (
   { open: Open } | { read: Read | Prefetch; batch?: number } | { cancel: true } | { finish: number }
 );
 export type Reply = { id: number } & (
   | { value: Index | Uint8Array<ArrayBuffer> | undefined }
   | { retry: Parameters<Notify>[0] }
+  | { sample: Sample }
   | { error: Failure; detail?: { readCode: string; attempts?: number } }
 );
 
@@ -47,19 +50,21 @@ const metadata = 'content-metadata.json';
 const executable = 'League of Legends.exe';
 const client = 'LeagueClient.exe';
 let manifest: Manifest;
+let feedback: BundleFeedback;
 const bundlePolicy = { timeoutMs, retry };
 const pending = new Map<number, AbortController>();
+const observers = new Set<number>();
 const batches = new Map<number, Map<bigint, ManifestError>>();
 const cacheBytes = 16 * 1024 ** 2;
 
 // 从 PE 尾部按窗口查找版本。LCU 保留四段原文，只有 GAME 回退时合并构建号。
-async function exeVersion(file: RangeFile, role: Role) {
+async function exeVersion(file: RangeFile, role: Role, options: ReadOptions) {
   const decoder = new TextDecoder('utf-16le');
   const step = 1024n * 1024n;
   let overlap = '';
   for (let end = file.size; end > 0n;) {
     const start = end > step ? end - step : 0n;
-    const bytes = await file.readAt(start, end - start);
+    const bytes = await file.readAt(start, end - start, options);
     const text = decoder.decode(bytes.subarray(Number(start % 2n))) + overlap;
     for (const label of ['ProductVersion', 'FileVersion']) {
       for (let i = text.indexOf(label); i >= 0; i = text.indexOf(label, i + label.length)) {
@@ -76,14 +81,14 @@ async function exeVersion(file: RangeFile, role: Role) {
   throw new Error();
 }
 
-async function inspectVersion(role: Role): Promise<Pick<Index, 'version' | 'builds'>> {
+async function inspectVersion(role: Role, options: ReadOptions): Promise<Pick<Index, 'version' | 'builds'>> {
   const info = role === 'LCU' ? manifest.find(client) : (manifest.find(metadata) ?? manifest.find(executable));
   if (!info || info.link || !info.size || !info.chunkCount) throw new Error();
   const file = manifest.openFile(info.name);
   try {
-    if (info.name !== metadata) return await exeVersion(file, role);
+    if (info.name !== metadata) return await exeVersion(file, role, options);
     if (file.size > 65536n) throw new Error();
-    const bytes = await file.readAt(0n, file.size);
+    const bytes = await file.readAt(0n, file.size, options);
     const content = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))?.version;
     if (typeof content !== 'string' || !/^\d+\.\d+\.\d+(?:\+[\w.-]+)?$/.test(content)) throw new Error();
     return { version: content.split('+')[0], builds: { content } };
@@ -92,18 +97,26 @@ async function inspectVersion(role: Role): Promise<Pick<Index, 'version' | 'buil
   }
 }
 
-async function inspect({ raw, expected, bundles, role }: Open): Promise<Index> {
+async function inspect({ raw, expected, bundles, role }: Open, options: ReadOptions): Promise<Index> {
+  feedback = new BundleFeedback(
+    role,
+    bundles,
+    (id, sample) => send({ id, sample }),
+    (id) => observers.has(id),
+  );
   manifest = await Manifest.open(raw, {
+    ...options,
     expectedId: expected ? BigInt('0x' + expected) : undefined,
     // Riot 跨域响应可能隐藏 Content-Range。仍要求 206、可见范围、长度和分片内容全部匹配。
-    source: fetchBundles(bundles, { rangeCheck: 'content', fetch: fetchRiot }),
+    source: feedback.source,
     cacheBytes,
-    // GAME 的皮肤声明多为分散的小分片。限制在途请求，解压后的缓存预算仍按索引独立计算。
-    concurrency: role === 'GAME' ? 12 : 6,
+    // LCU 的小头像分散在许多独立区间。后台最多占 24 路，保留 4 路给详情和原画。
+    concurrency: role === 'LCU' ? 28 : 12,
     // 只有绑定执行物理区间重试。不要再设置顶层 attempts 或包裹逻辑文件读取。
     ...bundlePolicy,
-    diagnosticLevel: 'warning',
+    diagnosticLevel: 'debug',
     onDiagnostic(event) {
+      if (observers.size) feedback.record(event);
       if (event.event !== 'retry' || !event.attempt) return;
       const id = Number(event.operationId);
       if (!pending.has(id)) return;
@@ -143,7 +156,7 @@ async function inspect({ raw, expected, bundles, role }: Open): Promise<Index> {
   }
   if (!archives.length || (role === 'GAME' && !bases.some((base) => names.has(base)))) throw new Error();
   const manifest_id = manifest.id.toString(16).toUpperCase().padStart(16, '0');
-  return { manifest_id, archives, ...(await inspectVersion(role)) };
+  return { manifest_id, archives, ...(await inspectVersion(role, options)) };
 }
 
 async function read(request: Read | Prefetch, signal: AbortSignal, id: number, batch?: number) {
@@ -223,13 +236,17 @@ self.onmessage = async ({ data }: MessageEvent<Command>) => {
   if ('cancel' in data) return pending.get(id)?.abort();
   const controller = new AbortController();
   pending.set(id, controller);
+  if (data.observe) observers.add(id);
   try {
-    if ('open' in data) send({ id, value: await inspect(data.open) });
-    else {
-      const value = await read(data.read, controller.signal, id, data.batch);
-      send({ id, value }, value ? [value.buffer] : []);
-    }
+    const value =
+      'open' in data
+        ? await inspect(data.open, { signal: controller.signal, operationId: String(id) })
+        : await read(data.read, controller.signal, id, data.batch);
+    if (data.observe) feedback.finish(id, false);
+    send({ id, value }, value instanceof Uint8Array ? [value.buffer] : []);
   } catch (error) {
+    if (data.observe)
+      feedback?.finish(id, controller.signal.aborted, error instanceof ManifestError ? error : undefined);
     // RMAN 自身损坏与读取元数据分片时的解压失败可能同为 decompress。
     // 只有前者属于输入错误，后者应允许重试。
     const invalid =
@@ -240,5 +257,6 @@ self.onmessage = async ({ data }: MessageEvent<Command>) => {
     send({ id, error: invalid ? 'invalid' : 'unavailable', detail });
   } finally {
     pending.delete(id);
+    observers.delete(id);
   }
 };

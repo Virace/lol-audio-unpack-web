@@ -4,13 +4,13 @@ import {
   createWad,
   instantiate,
   type Decompress,
-  type Wad,
   type WadEntry,
 } from 'league-tools-web';
 import wasmUrl from 'league-tools-web/all.wasm?url';
 import { ZSTDDecoder } from 'zstddec';
-import { batchOf, Readers, readSignal } from '../reads';
+import { readSignal } from '../reads';
 import type { GameFiles, GameSource } from './files';
+import { WadFile, type WadPool } from './wad-pool';
 
 // 同步检查与底层区间读取共用同一信号，既能丢弃迟到结果，也能停掉仍在传输的分片。
 export function guard(signal: AbortSignal, verify: () => void) {
@@ -51,7 +51,10 @@ export async function createTools(signal: AbortSignal) {
   return { wad: await createWad(wasm), events: await createEvents(wasm), media: await createMedia(wasm) };
 }
 export type Tools = Awaited<ReturnType<typeof createTools>>;
-export type Origin = { wad: Wad; name: string; path: string; entry: WadEntry };
+export type Origin = { name: string; path: string; entry: WadEntry; file: WadFile };
+
+/** 未找到或来源有歧义。与已命中条目的实际读取故障分开。 */
+export class UnverifiedAsset extends Error {}
 
 // 远端按有限并发读取互不依赖的目录和声明。结果仍按原顺序参与来源匹配。
 export async function readInOrder<T, U>(remote: boolean, items: T[], load: (item: T) => Promise<U>) {
@@ -80,8 +83,7 @@ export async function readInOrder<T, U>(remote: boolean, items: T[], load: (item
 }
 
 export class Archives {
-  private parts = new Map<string, { wad: Wad; input: GameSource }>();
-  private readers = new Map<string, Readers>();
+  private parts = new Map<string, { file: WadFile; release: () => void }>();
   private readonly lifetime = new AbortController();
   private queue = Promise.resolve();
   private signal: AbortSignal;
@@ -97,32 +99,24 @@ export class Archives {
     return signal ? readSignal(this.lifetime.signal, signal) : this.lifetime.signal;
   }
 
-  static async open(files: GameFiles, paths: string[], tools: Tools, signal?: AbortSignal) {
+  static async open(files: GameFiles, paths: string[], tools: Tools, signal?: AbortSignal, pool?: WadPool) {
     const archives = new Archives(files.remote, signal);
     try {
       const order = await readInOrder(files.remote, paths, async (path) => {
         archives.signal.throwIfAborted();
         const item = await files.open(path);
         const name = item.path.replace(/^Game\//i, '');
-        const input = item.file;
-        const wad = await tools.wad.open(
-          {
-            size: input.size,
-            readAt(offset, length) {
-              if (length > limit) throw new Error('单次读取超过 256 MiB。');
-              const readers = archives.readers.get(item.path);
-              const signal = readers ? readSignal(archives.signal, readers.signal) : archives.signal;
-              return input.readAt(offset, length, signal);
-            },
-          },
-          { name, decompress },
-        );
+        const open = (request: AbortSignal) =>
+          new WadFile(item.file, files.remote).open(tools.wad, { name, decompress }, request);
+        const part = pool
+          ? await pool.acquire(item.path, archives.signal, open)
+          : await open(archives.signal).then((file) => ({ file, release: () => file.close() }));
         // 另一份包先失败时，迟到的目录也要释放。
         if (archives.signal.aborted) {
-          wad.close();
+          part.release();
           archives.signal.throwIfAborted();
         }
-        archives.parts.set(item.path, { wad, input });
+        archives.parts.set(item.path, part);
         return item.path;
       });
       archives.parts = new Map(order.map((name) => [name, archives.parts.get(name)!]));
@@ -133,17 +127,12 @@ export class Archives {
     }
   }
 
-  // 资料包的图像、译名和大厅条目可以同时读取。绑定共享同一 WAD 区间源，
-  // 按包跟踪仍在使用它的调用，取消一张图不会中断其他正在读取的条目。
-  asset({ name, wad, entry }: Origin, signal?: AbortSignal) {
-    signal?.throwIfAborted();
-    if (!this.remote) return wad.readEntry(entry);
-    let readers = this.readers.get(name);
-    if (!readers || readers.signal.aborted || (!readers.busy && batchOf(readers.signal) !== batchOf(signal))) {
-      readers = new Readers(signal);
-      this.readers.set(name, readers);
-    }
-    return readers.wait(signal, wad.readEntry(entry));
+  asset({ file, entry }: Origin, signal?: AbortSignal) {
+    return file.read(entry, signal ?? this.signal);
+  }
+
+  window({ file, entry }: Origin) {
+    return file.window(entry, () => this.signal);
   }
 
   // 绑定把区间源固定到 WAD。目录建好后，试听、参数和交付各用自己的取消信号，
@@ -173,7 +162,7 @@ export class Archives {
         // 缺失或不唯一的条目交给原查询处理，不提前读取任一候选。
         continue;
       }
-      const { input } = this.parts.get(hit.name)!;
+      const { input } = hit.file;
       const { offset, compressedSize, size } = hit.entry;
       if (!compressedSize || size > limit || compressedSize > limit) continue;
       if (mode === 'small' && compressedSize > 1024) continue;
@@ -191,24 +180,23 @@ export class Archives {
 
   find(path: string): Origin[] {
     const hits: Origin[] = [];
-    for (const [name, { wad }] of this.parts) {
-      const entries = wad.findEntries(path);
-      if (entries.length > 1) throw new Error('WAD 内路径不唯一 · ' + path);
-      if (entries.length) hits.push({ wad, name, path, entry: entries[0] });
+    for (const [name, { file }] of this.parts) {
+      const entries = file.wad.findEntries(path);
+      if (entries.length > 1) throw new UnverifiedAsset('WAD 内路径不唯一 · ' + path);
+      if (entries.length) hits.push({ name, path, entry: entries[0], file });
     }
     return hits;
   }
 
   unique(path: string) {
     const hits = this.find(path);
-    if (hits.length !== 1) throw new Error((hits.length ? '来源不唯一' : '未找到资源') + ' · ' + path);
+    if (hits.length !== 1) throw new UnverifiedAsset((hits.length ? '来源不唯一' : '未找到资源') + ' · ' + path);
     return hits[0];
   }
 
   close() {
     this.lifetime.abort();
-    this.readers.clear();
-    for (const { wad } of this.parts.values()) wad.close();
+    for (const part of this.parts.values()) part.release();
     this.parts.clear();
   }
 }

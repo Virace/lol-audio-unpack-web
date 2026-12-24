@@ -41,7 +41,7 @@ export class Selection {
     // 旧凭据验证通过后，仍须从同一来源重建声明、核实媒体号、物理位置和首选事件。
     const listing = await Listing.open(client, target, item.scope, check, partial ? 'partial' : 'joint');
     try {
-      await listing.loadEvents(client, target);
+      await listing.loadEvents(client, target, check.signal);
       check();
       return await run(listing);
     } finally {

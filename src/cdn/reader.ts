@@ -1,6 +1,7 @@
 import ReaderWorker from './reader-worker.ts?worker';
 import type { Command, Index, Open, Prefetch, Read, Reply } from './reader-worker';
 import { failure, type Role } from './transport';
+import { listener, ongoing, stoppedBy, type Sample } from './feedback';
 import { GameFiles, plugin } from '../game/files';
 import { batchOf } from '../reads';
 
@@ -9,6 +10,9 @@ type Pending = (reply?: Reply) => void;
 export class Reader {
   private worker = new ReaderWorker();
   private calls = new Map<number, Pending>();
+  private queued = new Map<() => void, number>();
+  private foreground = 0;
+  private background = 0;
   private next = 0;
   closed = false;
 
@@ -21,8 +25,36 @@ export class Reader {
     return this.call<Index>({ id: ++this.next, open: { ...open, role: this.role } }, signal, [open.raw.buffer]);
   }
 
-  read(read: Read, signal?: AbortSignal) {
-    return this.call<Uint8Array<ArrayBuffer>>({ id: ++this.next, read }, signal);
+  async read(read: Read, signal?: AbortSignal) {
+    // 后台读只占部分窗口。前台到达后先停止派发新的后台请求，不打断已共享的区间。
+    const low = listener(signal)?.background;
+    const limit = this.role === 'GAME' ? 2 : low === 'portrait' && read.length <= 96 * 1024 ? 24 : 6;
+    if (low && (this.foreground || this.background >= limit)) {
+      await new Promise<void>((resolve, reject) => {
+        signal?.throwIfAborted();
+        if (this.closed) throw failure('expired', 'zh', this.role);
+        const cancel = () => {
+          this.queued.delete(start);
+          reject(signal?.reason);
+        };
+        const start = () => {
+          this.queued.delete(start);
+          signal?.removeEventListener('abort', cancel);
+          this.background++;
+          resolve();
+        };
+        this.queued.set(start, limit);
+        signal?.addEventListener('abort', cancel, { once: true });
+      });
+    } else if (low) this.background++;
+    else this.foreground++;
+    try {
+      return await this.call<Uint8Array<ArrayBuffer>>({ id: ++this.next, read }, signal);
+    } finally {
+      if (low) this.background--;
+      else this.foreground--;
+      if (!this.foreground) for (const [start, budget] of this.queued) if (this.background < budget) start();
+    }
   }
 
   prefetch(read: Prefetch, signal: AbortSignal) {
@@ -47,7 +79,15 @@ export class Reader {
         command.batch = batch.id;
       }
       const { id } = command;
+      const notify = listener(signal)?.notify;
+      const active = new Map<string, Sample>();
+      command.observe = !!notify;
+      function finishReads(reason: Sample['reason']) {
+        for (const sample of active.values()) notify?.({ ...sample, outcome: 'cancelled', reason });
+        active.clear();
+      }
       const cancel = () => {
+        finishReads(stoppedBy(signal));
         this.calls.delete(id);
         if ('open' in command) this.close();
         else this.worker.postMessage({ id, cancel: true } satisfies Command);
@@ -55,12 +95,20 @@ export class Reader {
       };
       signal?.addEventListener('abort', cancel, { once: true });
       const finish: Pending = (reply) => {
+        if (reply && 'sample' in reply) {
+          const sample = reply.sample;
+          if (ongoing(sample)) active.set(sample.execution_id, sample);
+          else active.delete(sample.execution_id);
+          notify?.(sample);
+          return;
+        }
         if (reply && 'retry' in reply) {
           if (!batch?.closed) batch?.notify?.(reply.retry);
           return;
         }
         signal?.removeEventListener('abort', cancel);
         this.calls.delete(id);
+        finishReads(this.closed ? 'closed' : 'source');
         if (!reply || 'error' in reply)
           reject(Object.assign(failure(reply?.error ?? 'unavailable', 'zh', this.role), reply?.detail));
         else resolve(reply.value as T);
@@ -77,6 +125,7 @@ export class Reader {
   close() {
     if (this.closed) return;
     this.closed = true;
+    for (const start of this.queued.keys()) start();
     this.worker.terminate();
     for (const finish of this.calls.values()) finish();
   }

@@ -112,6 +112,19 @@ export class Files extends GameFiles<FileSystemFileHandle> {
     return { file: rangeSource(await this.current(item.file)), path: item.path };
   }
 
+  // 准备期间目录可能被撤权或更新。只重新核实已用的只读句柄，不申请权限。
+  async verify(signal: AbortSignal) {
+    if (!this.stamps.size) {
+      const dir = this.list(champs).length ? champs : maps;
+      await this.open(dir + '/' + this.list(dir)[0]);
+    }
+    for (const file of this.stamps.keys()) {
+      signal.throwIfAborted();
+      await this.current(file);
+    }
+    signal.throwIfAborted();
+  }
+
   async versions() {
     const versions: Record<string, string> = {};
     for (const kind of ['code', 'content']) {

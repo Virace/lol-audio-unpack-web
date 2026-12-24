@@ -2,26 +2,27 @@ import type {
   AudioInfo,
   Backend,
   CallContext,
-  ChooseInput,
+  FamilySide,
   Position,
   Probe,
   RawTrack,
   Resources,
-  SkinSharing,
   TrackScope,
   PreviewSession,
 } from '../contract/v1';
 import { version } from '../package.json';
-import { cached, type Shared } from './reads';
-import { createTools, guard, type Check } from './game/archives';
-import { Catalog, type Target } from './game/catalog';
+import { ReadCache, readSignal } from './reads';
+import { guard, type Check } from './game/archives';
+import type { Catalog, Target } from './game/catalog';
 import { inspect, locateMedia, ownership, skinIds } from './game/banks';
 import { family, skinSharing } from './game/sharing';
-import { portrait, cover } from './game/art';
+import { cover } from './game/art';
 import { items, itemIcon } from './game/items';
-import { Files } from './game/files';
-import { Manifests, candidates } from './cdn/sessions';
+import { candidates } from './cdn/sessions';
+import { cacheNotice, observed, stopReading } from './cdn/feedback';
 import { failure } from './cdn/transport';
+import { Sources } from './sources';
+import { image } from './portraits';
 import { Listing } from './game/listing';
 import { Selection, scopeKey } from './game/selection';
 import { download, invalid, InvalidDownload, prepare, samples, type Options } from './delivery/download';
@@ -29,26 +30,9 @@ import { Feedback } from './delivery/feedback';
 import { result } from './delivery/report';
 import { preview } from './audio/preview';
 
-type Picker = (options: { mode: 'read' }) => Promise<FileSystemDirectoryHandle>;
-async function choose(input: ChooseInput) {
-  if (input.kind === 'drop') return input.handle;
-  const host = window as Window & { showDirectoryPicker?: Picker };
-  return host.showDirectoryPicker?.({ mode: 'read' });
-}
-function isDirectory(value: unknown): value is FileSystemDirectoryHandle {
-  return (
-    !!value &&
-    typeof value === 'object' &&
-    'kind' in value &&
-    value.kind === 'directory' &&
-    'getDirectoryHandle' in value &&
-    typeof value.getDirectoryHandle === 'function'
-  );
-}
-
 type Slot = { key: string; controller: AbortController; listing?: Listing };
-function discard(slot: Slot) {
-  slot.controller.abort();
+function discard(slot: Slot, reason: 'source' | 'closed' = 'source') {
+  stopReading(slot.controller, reason);
   slot.listing?.close();
 }
 const slotId = (target: Target, lobby?: boolean) => (lobby ? 'lobby/' : 'media/') + target.alias;
@@ -61,14 +45,9 @@ export function createBackend(resources: Resources): Backend {
   const submitted = new Set<string>();
   const session = new Selection();
   const parameters = new WeakMap<RawTrack, AudioInfo>();
-  const sharing = new Map<Target, Shared<SkinSharing>>();
-  let choice: { ref: string; files: Files } | undefined;
-  let picked: typeof choice;
-  let catalog: Catalog | undefined;
-  let opening: { ref: string; controller: AbortController } | undefined;
-  const manifests = new Manifests((ref) => ref === catalog?.source.source_ref || ref === opening?.ref);
+  const sharing = new ReadCache<Target, FamilySide>(4);
+  const sources = new Sources(bundle.labels.classic_rift.zh, reset);
   let closed = false;
-  let generation = 0;
   let current: PreviewSession | undefined;
   // 普通、经典和两组大厅可以并行打开。离开英雄时释放已打开的容器，保留会话选择。
   const active = new Map<string, Slot>();
@@ -80,25 +59,23 @@ export function createBackend(resources: Resources): Backend {
   }
   function clearListings() {
     current?.release();
-    for (const slot of active.values()) discard(slot);
+    for (const slot of active.values()) discard(slot, closed ? 'closed' : 'source');
     active.clear();
     subject = undefined;
   }
   function reset() {
-    generation++;
     clearListings();
     session.clear();
     sharing.clear();
     submitted.clear();
-    catalog?.close();
-    catalog = undefined;
   }
   function source(ctx: CallContext) {
     check(ctx);
-    if (!catalog) throw new Error('请重新选择游戏目录。');
-    return catalog;
+    if (!sources.catalog) throw new Error('请重新选择游戏目录。');
+    return sources.catalog;
   }
-  function request(scope: TrackScope, ctx: CallContext) {
+  function request(scope: TrackScope, ctx: CallContext, background = false) {
+    ctx = observed(ctx, background);
     const client = source(ctx);
     client.validate(scope);
     const verify = () => {
@@ -155,10 +132,15 @@ export function createBackend(resources: Resources): Backend {
       check(ctx);
       if (active.get(id) !== slot) throw new DOMException('当前查询已切换。', 'AbortError');
     }
-    return { client, target, listing: slot.listing, verify };
+    return {
+      client,
+      target,
+      listing: slot.listing,
+      verify: guard(client.signal(ctx.signal, slot.controller.signal), verify),
+    };
   }
   function locate(item: Position, ctx: CallContext) {
-    const { client, listing, verify } = activeListing(item.scope, ctx);
+    const { listing, verify } = activeListing(item.scope, ctx);
     const clip = listing.locate(item);
     return {
       ...clip,
@@ -167,7 +149,7 @@ export function createBackend(resources: Resources): Backend {
         verify();
         await clip.verifySource();
         verify();
-        const bytes = await clip.read(client.signal(ctx.signal, ...(signal ? [signal] : [])));
+        const bytes = await clip.read(signal ? readSignal(verify.signal, signal) : verify.signal);
         verify();
         return bytes;
       },
@@ -189,6 +171,7 @@ export function createBackend(resources: Resources): Backend {
   }
 
   async function previewDelivery(input: Options, ctx: CallContext) {
+    ctx = observed(ctx);
     const options = structuredClone(input);
     const error = invalid(options);
     if (error) throw Object.assign(new Error(error.error ?? '导出选项无效。'), error);
@@ -213,6 +196,8 @@ export function createBackend(resources: Resources): Backend {
           selection: 'session',
           features: [
             'browserPreferences',
+            'prepareSource',
+            'readProgress',
             'bookmarks',
             'exportPreview',
             'lobby',
@@ -249,91 +234,30 @@ export function createBackend(resources: Resources): Backend {
     },
     async inspectManifest(input, ctx) {
       check(ctx);
-      return manifests.inspect(input, ctx);
+      return sources.inspect(input, ctx);
     },
     async chooseSource(input, ctx) {
       check(ctx);
-      opening?.controller.abort();
-      const before = ++generation;
-      let root: unknown;
-      try {
-        root = await choose(input);
-      } catch (error) {
-        check(ctx);
-        if (error && typeof error === 'object' && 'name' in error && error.name === 'AbortError')
-          return { status: 'cancelled' };
-        return { status: 'unavailable' };
-      }
+      return sources.choose(input, ctx);
+    },
+    async prepareSource(input, ctx) {
       check(ctx);
-      if (before !== generation) return { status: 'expired' };
-      if (!isDirectory(root)) return { status: input.kind === 'pick' ? 'unsupported' : 'invalid' };
-      const files = new Files();
-      await files.scan(root);
+      return sources.prepare(input, ctx);
+    },
+    async preparedPortrait(input, ctx) {
       check(ctx);
-      if (before !== generation) return { status: 'expired' };
-      const locales = files.locales();
-      picked = { files, ref: crypto.randomUUID() };
-      return { status: 'chosen', source_ref: picked.ref, locales };
+      return sources.preparedPortrait(input, ctx);
+    },
+    async discardPreparation({ preparation }, ctx) {
+      check(ctx);
+      sources.discard(preparation);
     },
     async open(input, ctx) {
       check(ctx);
-      opening?.controller.abort();
-      const before = ++generation;
-      if (
-        !input ||
-        typeof input.source_ref !== 'string' ||
-        !input.source_ref ||
-        Object.keys(input).some((key) => !['kind', 'source_ref', 'locale'].includes(key)) ||
-        (input.kind !== undefined && input.kind !== 'cdn')
-      )
-        throw failure('invalid', ctx.language);
-      const { source_ref: ref, locale } = input;
-      const cdn = input.kind === 'cdn';
-      const directory = picked?.ref === ref ? picked : choice?.ref === ref ? choice : undefined;
-      if (cdn && directory) throw failure('invalid', ctx.language);
-      const remote = cdn ? manifests.get(ref, ctx.language) : undefined;
-      if (remote && (!locale || !remote.choice.locales.includes(locale)))
-        throw failure('invalid', ctx.language, 'GAME');
-      const files = remote?.files ?? directory?.files;
-      if (!files) throw new Error('请选择游戏目录。');
-      const controller = new AbortController();
-      opening = { ref, controller };
-      const signal = AbortSignal.any([ctx.signal as AbortSignal, controller.signal]);
-      let next: Catalog | undefined;
-      const cancel = () => next?.close();
-      signal.addEventListener('abort', cancel, { once: true });
-      try {
-        const verify = () => {
-          signal.throwIfAborted();
-          check(ctx);
-          if (before !== generation) throw new DOMException('来源已变化。', 'AbortError');
-          if (cdn) manifests.get(ref, ctx.language);
-        };
-        next = new Catalog(await createTools(signal), files);
-        verify();
-        const opened = await next.connect(ref, locale, bundle.labels.classic_rift.zh, verify);
-        verify();
-        // 确认新来源可用后再释放原目录、试听和凭据，取消或失败不影响原会话。
-        reset();
-        choice = directory;
-        picked = undefined;
-        catalog = next;
-        return opened;
-      } catch (error) {
-        next?.close();
-        signal.throwIfAborted();
-        if (remote && next && remote.choice.lcu && (error as { error_code?: string })?.error_code !== 'expired') {
-          const code =
-            (error as { error_code?: string })?.error_code === 'unavailable' ? 'unavailable' : 'invalid';
-          throw failure(code, ctx.language, 'LCU');
-        }
-        throw error;
-      } finally {
-        signal.removeEventListener('abort', cancel);
-        if (opening?.controller === controller) opening = undefined;
-      }
+      return sources.open(input, ctx);
     },
     async details(scope, ctx) {
+      ctx = observed(ctx);
       const client = source(ctx);
       const target = client.target(scope);
       // 联合浏览会在 familyMedia 同时查询两侧的带皮肤详情，不能使刚分配的凭据失效。
@@ -344,6 +268,7 @@ export function createBackend(resources: Resources): Backend {
       return structuredClone(details);
     },
     async media(scope, ctx) {
+      ctx = observed(ctx);
       const client = source(ctx);
       const target = client.target(scope);
       const key = scopeKey(scope);
@@ -354,15 +279,17 @@ export function createBackend(resources: Resources): Backend {
         previous.listing &&
         scope.known_stamp === previous.listing.directory.stamp &&
         (!scope.with_events || previous.listing.directory.events)
-      )
+      ) {
+        if (client.remote) cacheNotice(ctx.signal, scope.lobby ? 'LCU' : 'GAME');
         return { unchanged: true, stamp: scope.known_stamp };
+      }
       if (!scope.lobby) replaceMedia(scope);
       const { slot, verify: checkListing } = reserve(target, scope, ctx);
       const listing = await Listing.open(client, target, scope, checkListing);
       try {
         checkListing();
         if (scope.with_events) {
-          await listing.loadEvents(client, target);
+          await listing.loadEvents(client, target, checkListing.signal);
           checkListing();
         }
         slot.listing = listing;
@@ -398,14 +325,17 @@ export function createBackend(resources: Resources): Backend {
         const target = client.target(scope);
         if (target.map || !target.id) return { shared: {}, independent: {} };
         const read = (check: Check) => inspect(client, target, check, (banks) => skinSharing(banks, target));
-        if (!client.remote) return structuredClone(await read(verify));
-        // 清单在同一来源和配音内不可变。只留最近四个英雄的判定，不持有 WAD 或媒体位置。
-        if (!sharing.has(target) && sharing.size >= 4) sharing.delete(sharing.keys().next().value!);
-        const result = await cached(sharing, target, verify.signal, (shared) =>
-          read(guard(shared, () => client.validate(scope))),
+        if (!client.remote) return structuredClone((await read(verify)).sharing);
+        // Target 绑定本次清单、配音和英雄。共享关系不依赖传入的皮肤，只有完整结果才可复用。
+        if (sharing.ready(target)) cacheNotice(verify.signal, 'GAME');
+        const result = await sharing.get(
+          target,
+          verify.signal,
+          (shared) => read(guard(shared, () => client.validate(scope))),
+          (side) => side.skins.every(({ skin }) => Array.isArray(side.sharing.independent[skin])),
         );
         verify();
-        return structuredClone(result);
+        return structuredClone(result.sharing);
       },
       async skinFamily(scope, ctx) {
         const { client, verify } = request(scope, ctx);
@@ -413,7 +343,9 @@ export function createBackend(resources: Resources): Backend {
         return structuredClone(await inspect(client, classic, verify, (banks) => family(banks, classic)));
       },
       async familyMedia(input, ctx) {
-        const { client } = request(input, ctx);
+        ctx = observed(ctx);
+        const client = source(ctx);
+        client.validate(input);
         const classic = variant(client, input);
         if (!input.champion_skins?.length || !input.classic_skins?.length) throw new Error('请选择两侧的皮肤。');
         const { source_ref, source_stamp, locale } = input;
@@ -426,7 +358,7 @@ export function createBackend(resources: Resources): Backend {
         replaceMedia(first, second);
         const a = reserve(ordinary, first, ctx),
           b = reserve(classic, second, ctx);
-        const checkBoth = guard(AbortSignal.any([a.verify.signal, b.verify.signal]), () => {
+        const checkBoth = guard(readSignal(a.verify.signal, b.verify.signal), () => {
           a.verify();
           b.verify();
         });
@@ -434,9 +366,9 @@ export function createBackend(resources: Resources): Backend {
         let right: Listing | undefined;
         try {
           right = await Listing.open(client, classic, second, checkBoth, 'joint');
-          const events = await left.loadEvents(client, ordinary);
+          const events = await left.loadEvents(client, ordinary, checkBoth.signal);
           checkBoth();
-          const other = await right.loadEvents(client, classic);
+          const other = await right.loadEvents(client, classic, checkBoth.signal);
           await Listing.compare(left, right, checkBoth);
           checkBoth();
           a.slot.listing = left;
@@ -466,16 +398,16 @@ export function createBackend(resources: Resources): Backend {
         return inspect(client, target, verify, (banks) => locateMedia(banks, target, id, scope.category));
       },
       async portrait(scope, ctx) {
-        const { client, verify } = request(scope, ctx);
-        const image = await portrait(client, scope, verify.signal);
+        const { verify } = request(scope, ctx, true);
+        const result = await image(ctx, () => sources.portrait(scope, verify.signal));
         verify();
-        return image;
+        return result;
       },
       async cover(scope, ctx) {
-        const { client, verify } = request(scope, ctx);
-        const image = await cover(client, scope, verify.signal);
+        const { client, verify } = request(scope, ctx, scope.skin_art === 'loading' || scope.skin_art === 'tile');
+        const result = await image(ctx, () => cover(client, scope, verify.signal));
         verify();
-        return image;
+        return result;
       },
       async items(input, ctx) {
         const { client, verify } = request(input, ctx);
@@ -485,7 +417,7 @@ export function createBackend(resources: Resources): Backend {
         const current = slot?.key === scopeKey(scope) && slot.listing;
         const listing = current || (await Listing.open(client, target, scope, verify));
         try {
-          await listing.loadEvents(client, target);
+          await listing.loadEvents(client, target, verify.signal);
           const result = await items(client, listing.directory, verify.signal);
           verify();
           if (current && slot !== active.get(slotId(target)))
@@ -496,20 +428,22 @@ export function createBackend(resources: Resources): Backend {
         }
       },
       async itemIcon(input, ctx) {
-        const { client, verify } = request(input, ctx);
-        const image = await itemIcon(client, input.id, verify.signal);
+        const { client, verify } = request(input, ctx, true);
+        const result = await image(ctx, () => itemIcon(client, input.id, verify.signal));
         verify();
-        return image;
+        return result;
       },
       async relations(scope, ctx) {
+        ctx = observed(ctx);
         const { client, target, listing, verify } = activeListing(scope, ctx);
-        const events = await listing.loadEvents(client, target);
+        const events = await listing.loadEvents(client, target, verify.signal);
         verify();
         const { stamp, warnings } = listing.directory;
         return structuredClone({ stamp, events, warnings });
       },
       async parameters({ scope, stamp, items, save }, ctx) {
-        const { listing, verify } = activeListing(scope, ctx);
+        ctx = observed(ctx, true);
+        const { client, listing, verify } = activeListing(scope, ctx);
         if (stamp !== listing.directory.stamp) throw new Error('媒体目录已失效，请刷新。');
         if (save) throw new Error('浏览器模式不支持自动入库。');
         if (items.length < 1 || items.length > 16) throw new Error('请一次查询 1 至 16 个位置。');
@@ -518,16 +452,38 @@ export function createBackend(resources: Resources): Backend {
         for (const item of items) {
           try {
             const clip = locate({ ...item, scope, stamp }, ctx);
-            if (clip.track.fragment) throw new Error('这是预加载片段，请选择完整来源。');
+            if (clip.track.fragment) {
+              const error =
+                ctx.language === 'en'
+                  ? 'Select the complete audio. This is a prefetch fragment.'
+                  : '这是预加载片段，请选择完整来源。';
+              results.push({ error });
+              continue;
+            }
             let info = parameters.get(clip.track);
+            if (info && client.remote) cacheNotice(verify.signal, scope.lobby ? 'LCU' : 'GAME');
             if (!info) {
               const decoder = await import('./audio/decode');
               info = await decoder.parameters(await clip.read(), clip.filename);
               parameters.set(clip.track, info);
             }
             results.push({ ...info });
-          } catch (error) {
-            results.push({ error: (error as Error).message });
+          } catch (cause) {
+            verify();
+            let error = ctx.language === 'en' ? 'Could not read the audio parameters.' : '无法读取音频参数。';
+            if (
+              client.remote &&
+              cause instanceof Error &&
+              'error_code' in cause &&
+              (cause.error_code === 'expired' || cause.error_code === 'unavailable')
+            )
+              error = failure(cause.error_code, ctx.language, scope.lobby ? 'LCU' : 'GAME').message;
+            else if (cause instanceof DOMException && cause.name === 'NotAllowedError')
+              error =
+                ctx.language === 'en'
+                  ? 'Cannot read the game folder. Check read access.'
+                  : '无法读取游戏目录，请检查读取权限。';
+            results.push({ error });
           }
           verify();
         }
@@ -535,6 +491,7 @@ export function createBackend(resources: Resources): Backend {
       },
     },
     openPreview({ item, save }, ctx) {
+      ctx = observed(ctx);
       if (save) throw new Error('浏览器模式不支持自动入库。');
       const task = job(ctx);
       const position = structuredClone(item);
@@ -546,7 +503,7 @@ export function createBackend(resources: Resources): Backend {
       const read =
         local?.read ??
         ((signal: AbortSignal) => {
-          const check = guard(AbortSignal.any([signal, task.check.signal]), task.check);
+          const check = guard(readSignal(signal, task.check.signal), task.check);
           return session.use(task.client, position, check, async (listing) => {
             const clip = listing.locate({ ...position, stamp: listing.directory.stamp });
             if (clip.track.fragment) throw new Error(fragment);
@@ -565,6 +522,7 @@ export function createBackend(resources: Resources): Backend {
     },
     previewDelivery,
     async deliver(input, ctx) {
+      ctx = observed(ctx);
       check(ctx);
       if (input.target !== 'download') return { status: 'unsupported' };
       if (!input.submission || submitted.has(input.submission)) return { status: 'expired' };
@@ -592,11 +550,8 @@ export function createBackend(resources: Resources): Backend {
     },
     close() {
       closed = true;
-      opening?.controller.abort();
       reset();
-      choice = undefined;
-      picked = undefined;
-      manifests.close();
+      sources.close();
     },
   };
 }

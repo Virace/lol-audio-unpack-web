@@ -1,7 +1,9 @@
 import type { Language, ManifestInput, ManifestPart } from '../../contract/v1';
 import { fetchManifest, Interrupted, temporary } from './retry';
+import { listener } from './feedback';
+import { Transfer } from './transfer';
 
-const base = 'https://lol.secure.dyn.riotcdn.net/channels/public/';
+export const base = 'https://lol.secure.dyn.riotcdn.net/channels/public/';
 const limit = 64 * 1024 ** 2;
 const errors = {
   invalid: [
@@ -75,12 +77,18 @@ export function validate(input: ManifestInput) {
 export const fetchRiot: typeof fetch = (url, init) =>
   fetch(url, { ...init, credentials: 'omit', redirect: 'manual', referrerPolicy: 'no-referrer' });
 
-export function downloadManifest(id: string, signal: AbortSignal) {
-  return fetchManifest((attempt) => requestManifest(id, attempt), signal);
+export function downloadManifest(id: string, role: Role, signal: AbortSignal) {
+  const notify = listener(signal)?.notify;
+  return fetchManifest(
+    (attempt, transfer) => requestManifest(id, attempt, transfer),
+    signal,
+    notify && ((attempt) => new Transfer(role, attempt, notify)),
+  );
 }
 
-async function requestManifest(id: string, signal: AbortSignal) {
+async function requestManifest(id: string, signal: AbortSignal, transfer?: Transfer) {
   const response = await fetchRiot(base + 'releases/' + id + '.manifest', { signal });
+  transfer?.headers(response);
   const size = Number(response.headers.get('Content-Length'));
   if (response.status !== 200 || size > limit) {
     void response.body?.cancel().catch(() => {});
@@ -94,6 +102,7 @@ async function requestManifest(id: string, signal: AbortSignal) {
   const chunks: Uint8Array[] = [];
   let length = 0;
   for await (const part of response.body) {
+    transfer?.receive(part.byteLength);
     if (length + part.byteLength > limit) throw failure('invalid');
     if (buffer && length + part.byteLength > buffer.length) {
       chunks.push(buffer.subarray(0, length));

@@ -1,6 +1,7 @@
 import type { Directory, Item, ItemDirectory, Localized, RawEvent } from '../../contract/v1';
-import { cached, type Shared } from '../reads';
-import { hasPng, readImage } from './art';
+import { cached, ReadCache, type Shared } from '../reads';
+import { hasPng, imageFailure, readImage } from './art';
+import { UnverifiedAsset } from './archives';
 import type { Catalog } from './catalog';
 import { matches, optional, unique } from './names';
 
@@ -78,7 +79,7 @@ async function metadata(catalog: Catalog, signal: AbortSignal) {
       iconPath: row.iconPath,
     });
   }
-  return { names, records, icons: new Set<number>(), images: new Map<string, Shared<Uint8Array | undefined>>() };
+  return { names, records, icons: new Set<number>(), images: new ReadCache<string, Uint8Array | undefined>(96) };
 }
 
 // 工作台在切换装备时重新取得目录凭据。只复用本来源的显示资料，位置与事件每次从当前目录统计。
@@ -86,7 +87,12 @@ type Metadata = Awaited<ReturnType<typeof metadata>>;
 const cache = new WeakMap<Catalog, Shared<Metadata>>();
 
 function png(catalog: Catalog, data: Metadata, path: string, signal: AbortSignal) {
-  return cached(data.images, path, signal, (shared) => readImage(catalog, path, 'png', shared)).catch(optional);
+  return data.images.get(
+    path,
+    signal,
+    (shared) => readImage(catalog, path, 'png', shared),
+    (image) => !!image && image.length <= 96 * 1024,
+  );
 }
 
 export async function items(catalog: Catalog, directory: Directory, signal: AbortSignal): Promise<ItemDirectory> {
@@ -117,12 +123,22 @@ export async function items(catalog: Catalog, directory: Directory, signal: Abor
     group.set(match.id, events);
     if (!match.hint) result.matched++;
   }
-  const assets = catalog.remote && (confirmed.size || hints.size) ? await catalog.packages('default') : undefined;
+  const assets =
+    catalog.remote && (confirmed.size || hints.size) ? await catalog.packages('default', signal) : undefined;
   for (const group of [confirmed, hints]) {
     const output = group === confirmed ? result.items : result.hints;
     for (const [id, events] of [...group].sort(([a], [b]) => a - b)) {
       const { iconPath, ...record } = records.get(id)!;
-      if (assets ? hasPng(assets, iconPath) : await png(catalog, data, iconPath, signal)) icons.add(id);
+      if (assets) {
+        if (hasPng(assets, iconPath)) icons.add(id);
+      } else {
+        try {
+          if (await png(catalog, data, iconPath, signal)) icons.add(id);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!(error instanceof UnverifiedAsset)) warnings.push('无法读取装备图标 · ' + id);
+        }
+      }
       const positions = new Set(events.flatMap((e) => e.targets.map((target) => JSON.stringify(target))));
       output.push({
         ...record,
@@ -138,7 +154,19 @@ export async function items(catalog: Catalog, directory: Directory, signal: Abor
 export async function itemIcon(catalog: Catalog, id: number, signal: AbortSignal): Promise<Uint8Array> {
   const task = cache.get(catalog);
   const data = task && (await task.readers.wait(signal, task.result));
-  const image = data?.icons.has(id) && (await png(catalog, data, data.records.get(id)!.iconPath, signal));
+  let image: Uint8Array | undefined;
+  if (data?.icons.has(id)) {
+    const path = data.records.get(id)!.iconPath;
+    try {
+      // 目录图标在列出装备后仍可能被撤权或替换。交给调用方之前重验文件。
+      image = catalog.remote
+        ? await png(catalog, data, path, signal)
+        : await readImage(catalog, path, 'png', signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof UnverifiedAsset)) imageFailure(error);
+    }
+  }
   if (!image) throw Object.assign(new Error('未找到装备图标。'), { error_code: 'item_icon_missing' });
   return new Uint8Array(image);
 }

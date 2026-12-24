@@ -6,6 +6,8 @@ import { Banks, claims, kind, maxBytes, mediaPath, pathsOf, skinIds, sorted, typ
 import { eventBank, relations, type Locations } from './events';
 import { groupAudio, markOrdinary } from './sharing';
 import { annotate } from './semantics';
+import { ReadCache } from '../reads';
+import type { Prefetch } from './event-cache';
 
 type Clip = { track: RawTrack; verify: () => Promise<void>; read: (signal?: AbortSignal) => Promise<Uint8Array> };
 const key = (id: number, source: string) => JSON.stringify([id, source]);
@@ -46,7 +48,9 @@ export class Listing {
   private banks?: Banks;
   private graphs: EventGraph[] = [];
   private link?: () => RawEvent[];
-  private pending?: Promise<RawEvent[]>;
+  private readonly pending = new ReadCache<true, RawEvent[]>(0);
+  private reused?: RawEvent[];
+  private remember?: (rows: RawEvent[]) => void;
   private byPosition?: Map<string, RawEvent[]>;
   readonly directory: Directory = { stamp: crypto.randomUUID(), tracks: [], warnings: [] };
 
@@ -68,7 +72,8 @@ export class Listing {
     if (mode === 'partial') listing.failed = new Map();
     try {
       if (scope.lobby) {
-        for (const clip of await catalog.lobby(target, listing.directory.warnings!)) listing.add(clip);
+        for (const clip of await catalog.lobby(target, listing.directory.warnings!, check.signal))
+          listing.add(clip);
         listing.directory.events = [];
       } else {
         const ids = skinIds(scope.skin_ids);
@@ -133,9 +138,14 @@ export class Listing {
       }
     }
 
+    const cacheKey =
+      files.remote && !target.map && !target.prime && ids.length === 1
+        ? JSON.stringify([target.alias, ids[0], category, joint && !!ids[0]])
+        : '';
+    const reusable = catalog.links.has(cacheKey);
     try {
       await files.prefetch(
-        [...paths.keys()].filter((path) => mediaPath(path) || eventBank.test(path)),
+        [...paths.keys()].filter((path) => mediaPath(path) || (!reusable && eventBank.test(path))),
         'headers',
       );
     } catch (error) {
@@ -180,9 +190,12 @@ export class Listing {
     }
 
     // 事件图按完全相同的 BIN 声明分组。各图只见本组容器，避免同号事件跨皮肤串音。
+    const cached =
+      !warnings.length && !this.failed?.size ? catalog.links.get(cacheKey, this.directory.tracks) : undefined;
     const loaded = new Map<string, Uint8Array>();
     const scopes: Awaited<ReturnType<Listing['prepare']>>[] = [];
-    for (const group of groups) scopes.push(await this.prepare(banks, group, loaded, positions));
+    if (!cached) for (const group of groups) scopes.push(await this.prepare(banks, group, loaded, positions));
+    const prefetch = cached?.prefetch ?? scopes.map((scope) => scope.prefetch);
     for (const clip of this.clips.values()) {
       const { id, source, bytes, type, issue } = clip.track;
       const places = positions.get(id)!;
@@ -195,7 +208,7 @@ export class Listing {
         if (!/\.wpk$/i.test(p.path) || kind(p.path) !== type) continue;
         if (
           type === 'MUS' ||
-          scopes.some((s) => s.prefetch.get(id)?.some((paths) => paths.has(sample.path) && paths.has(p.path)))
+          prefetch.some((refs) => refs.get(id)?.some((paths) => paths.has(sample.path) && paths.has(p.path)))
         )
           candidates.set(p.track.source, p.archive);
       }
@@ -227,6 +240,14 @@ export class Listing {
         banks.releaseExcept(new Set([...archives.values()].flat()));
       }
     }
+    if (cached) {
+      this.reused = cached.rows;
+      return;
+    }
+    this.remember = (rows) => {
+      if (!warnings.length && !this.failed?.size)
+        catalog.links.set(cacheKey, this.directory.tracks, prefetch, rows);
+    };
     this.link = () => {
       const results = scopes.map(({ group, graph, ready, visible }) => ({
         skins: group.skins,
@@ -243,7 +264,7 @@ export class Listing {
     this.graphs.push(graph);
     const ready = new Set<string>();
     const declared = pathsOf(group.units);
-    const prefetch = new Map<number, Set<string>[]>();
+    const prefetch: Prefetch = new Map();
     for (const path of declared) {
       if (!eventBank.test(path)) continue;
       banks.check();
@@ -255,7 +276,7 @@ export class Listing {
           const parts = await Promise.all(
             hits.map((h) => {
               if (h.entry.size > maxBytes) throw new Error('事件库超出读取范围。');
-              return h.wad.readEntry(h.entry);
+              return banks.files.asset(h);
             }),
           );
           const [first, ...others] = parts;
@@ -286,18 +307,25 @@ export class Listing {
     return { group, graph, ready, visible, prefetch };
   }
 
-  async loadEvents(catalog: Catalog, target: Target) {
+  async loadEvents(catalog: Catalog, target: Target, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     if (this.directory.events) return this.directory.events;
-    if (!this.pending) {
+    if (this.reused) return (this.directory.events = this.reused);
+    return this.pending.get(true, signal, async (shared) => {
       const rows = this.link!();
+      const warnings: string[] = [];
+      await annotate(rows, target, catalog, warnings, shared);
+      shared.throwIfAborted();
+      this.directory.warnings!.push(...warnings);
+      this.remember?.(rows);
       this.releaseGraph();
-      this.pending = annotate(rows, target, catalog, this.directory.warnings!).then(() => rows);
-    }
-    return (this.directory.events = await this.pending);
+      return (this.directory.events = rows);
+    });
   }
 
   private releaseGraph() {
     this.link = undefined;
+    this.remember = undefined;
     for (const graph of this.graphs) graph.close();
     this.graphs = [];
   }
@@ -349,6 +377,8 @@ export class Listing {
   }
 
   close() {
+    this.pending.clear();
+    this.reused = undefined;
     this.releaseGraph();
     this.banks?.close();
     this.banks = undefined;
