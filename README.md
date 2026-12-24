@@ -50,9 +50,9 @@ aube run build
 
 ## 接入工作台
 
-后端提供 API 1.2，资源格式 1，最低工作台 1.1.0。双清单需要支持 [`riotCdn.pairs`](../lol-audio-unpack-workbench/contract/v1/riot-cdn.md) 的工作台构建，本地已核对 `9a6cce4`。只识别 `riotCdn.manifests` 的旧构建仍可使用 API 1.1 的单 GAME 输入。目录调用沿用 API 1.0。站点的跨域策略与配对检查见[发行说明](RELEASING.md#本地配对验收)。
+后端提供 API 1.3，资源格式 1，最低工作台 1.1.0。部分交付和进度需要按[下载能力](#浏览器下载反馈)协商。双清单需要支持 [`riotCdn.pairs`](../lol-audio-unpack-workbench/contract/v1/riot-cdn.md) 的工作台构建，本地已核对 `9a6cce4`。只识别 `riotCdn.manifests` 的旧构建仍可使用 API 1.1 的单 GAME 输入。目录调用沿用 API 1.0。站点的跨域策略与配对检查见[发行说明](RELEASING.md#本地配对验收)。
 
-本仓的[六份类型快照](contract/v1/index.ts)仅参与类型检查。升级时按工作台发行清单核对同一份 `-contract.zip` 和文件摘要，同步 `contract/v1/` 下的 `index.ts`、`operations.ts`、`playback.ts` 和三份 `wire-*.ts`。使用 [LAU 资源生成器](../../Python/lol-audio-unpack/lol_audio_unpack/web/resources.py) 的完整输出，保留原修订。需要生成时在 **LAU 主仓** 运行，输出文件须尚不存在。
+本仓的[七份类型快照](contract/v1/index.ts)仅参与类型检查。升级时按工作台发行清单核对同一份 `-contract.zip` 和文件摘要，同步 `contract/v1/` 下的 `index.ts`、`operations.ts`、`playback.ts`、`delivery.ts` 和三份 `wire-*.ts`。使用 [LAU 资源生成器](../../Python/lol-audio-unpack/lol_audio_unpack/web/resources.py) 的完整输出，保留原修订。需要生成时在 **LAU 主仓** 运行，输出文件须尚不存在。
 
 ~~~powershell
 uv run --locked python -B -m lol_audio_unpack.web.resources --output lau-resources-v1.json
@@ -90,6 +90,8 @@ await workbench.ready;
 - 索引按角色、清单内容和 Bundle 目录隔离。同侧按 ID 合并下载，文件与在线清单核对字节摘要后才共享索引。每个角色最多保留两份索引，空闲引用过期时重新检测。更换任一侧会得到不同的组合引用。
 - 同一清单来源和配音下，独立音频筛选最多缓存四位英雄的判定。换源、换配音或关闭时清空。远端装备列表先查图标目录，工作台实际请求时再读取和验证 PNG。多次请求同一项时，最后一位等待者取消才会中止共享读取。
 - [网络读取](src/cdn/transport.ts)默认使用 `https://lol.secure.dyn.riotcdn.net/channels/public/`。自定义 Bundle 目录仅接受该地址下的 `bundles/` 或 `https://lol.dyn.riotcdn.net/channels/public/bundles/`，不带凭据、查询和片段，不跟随重定向。分片须返回 206，检查可见的范围头、长度和内容，拒绝整包 200。每份索引的分片缓存上限为 16 MiB，关闭挂载释放 Worker。
+- [清单 GET](src/cdn/retry.ts) 由 Web 执行有限重试，物理 Bundle 区间只由 [RiotManifest](src/cdn/reader-worker.ts) 执行。每次读取含首次最多尝试 3 次，单次 25 秒，含退避总计 60 秒。网络中断、超时、短读、429 和 500/502/503/504 可重试，退避带抖动，并考虑可见的 `Retry-After`。404/410、错误范围、来源或内容校验失败直接停止。清单按可见长度或传输错误识别短读，已完整收到但无法解析的 RMAN 直接报错。共享读取只用一份预算，最后一个等待者退出时取消。已耗尽的分片只影响本次交付中依赖它的目标。
+- **依赖边界**　公开锁文件中的 `riotmanifest@3.0.0` 仅执行一次分片读取。ZIP-01 本地候选与其版本号相同，新增 `retry` 策略。核对[实际装配来源](RELEASING.md#本地配对验收)时须使用归档摘要，不能仅按版本号认定已支持分片重试。
 
 ### 本机目录
 
@@ -114,6 +116,15 @@ await workbench.ready;
 - [试听](src/audio/preview.ts)支持波形、跳播、调速和 A/B 区间循环。可在“设置 → 播放器”开启区间控件。浏览器需支持 WebAssembly 异常处理。保存无需先试听，播放进度、音量和区间不裁剪或改变文件。
 - 切换对象后仍能从“仅看已选”复核同一会话的选择。[位置凭据](src/game/selection.ts)绑定当前来源、配音和查询范围。重新打开目录、换配音或关闭后失效。勾选不写入站点存储。
 - [直接下载](src/delivery/download.ts)支持 `wem`（按原容器保留 WEM 或大厅 Ogg）、`wav` 和 `both`。WAV 忽略循环，可选 PCM16、PCM24、PCM32、Float32 和自动。片段只允许下载原件。单次读取和解压上限为 256 MiB，单件 WAV 的 PCM 上限为 512 MiB。
-- 单条可用台词命名，游戏专名和动作标签可分别选语言。分目录时可按类型或事件分组。多文件或含目录时自动打包，单文件也可选 ZIP。`previewDelivery` 和 `deliver` 共用[路径规则](src/delivery/names.ts)和独有筛选。已核实的共用位置才会被排除。ZIP 使用 `fflate@0.8.4` 逐项存储，浏览器仍需容纳整个包。`download_started` 只表示发起一次下载，实际保存位置和结果请在浏览器中确认。
+- 单条可用台词命名，游戏专名和动作标签可分别选语言。分目录时可按类型或事件分组。多文件或含目录时自动打包，单文件也可选 ZIP。`previewDelivery` 和 `deliver` 共用[路径规则](src/delivery/names.ts)和独有筛选。已核实的共用位置才会被排除。ZIP 使用 `fflate@0.8.4` 逐项存储，浏览器仍需容纳整个包。
 - 工作台按站点保存语言、布局、播放及导出偏好，清除站点数据会移除这些记录。新版工作台忽略旧的 `bookmarks` 声明。原件收藏、直接写目录、自动入库和批量任务仍由本机 LAU 提供。
 - 可用国服 `16.24.8476386` 亚索原皮检索“大招”，核对施放语音的三个位置和 `1578307795` 的 16,074 字节原件。地图 11 的 `1033476362` 有两个 WPK 正文和两个 BNK 片段。升级语义包时按[真实事件对照](docs/event-semantics.md#升级时如何验证)核对，历史实验见[接手入口](AGENTS.md)。
+
+### 浏览器下载反馈
+
+[API 1.3 的下载约定](../lol-audio-unpack-workbench/contract/v1/delivery.md)在 `delivery.zip` 上独立协商两项能力。工作台继续向 [Backend](src/index.ts) 发送完整选择，预览不下载。提交时保留相同的选项，附唯一 `submission`，同号最多触发一次下载。
+
+- `delivery.progress` 允许预览和提交分别在 `CallContext.onProgress` 接收快照。回调只属于这次调用，不放进业务参数。规划、读取或转码按位置计，封包和收尾按音频文件计。各阶段独立，`processed` 包含已处理的失败项。常规变化约每 200 ms 合并，阶段切换、重试和最终计数及时回报。重试的 `attempt` 含首次读取，不增加完成数。
+- `delivery.partialZip` 允许两次调用都显式传 `allowPartial: true`，最多 500 个去重位置。缺少该请求时保持原有完整交付语义。预览 `files` 只列能规划的路径，`failures` 可列出问题。提交仍传原选择，最终明细覆盖预览。每条失败的 `index` 从 0 起指向原始 `items`，路径未知时按所选格式记录。页面和包内清单共用失败明细，`error_code` 供程序识别，`error` 跟随本次 `CallContext.language`，独立于配音与命名语言。
+- `outcome` 为 `complete` 时不附清单。部分成功为 `partial`，自动下载一个 ZIP，包含成功音频和 `report` 指定的 JSON。双格式按目标分别核算，转换失败仍保留选中的原件，单选 WAV 不补原件。事件副本各算一个输出，`succeeded`、`failed` 均排除报告，`skipped` 按独有筛选排除的位置计算。
+- 全败为 `failed`，无匹配为 `empty`，两者均返回 `status: 'failed'` 和 `count: 0`。取消、切源、无法归属的选择和归档收尾错误会中止操作，不交付空包或坏包。成功时 `status: 'download_started'` 与 `count: 1` 只表示发起一次下载。浏览器决定写盘结果。

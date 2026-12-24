@@ -9,11 +9,11 @@ $env:LAU_RESOURCES = '完整资源 JSON 的绝对路径'
 npm run package
 ~~~
 
-[打包器](tools/package.mjs) 编译并回读 ZIP，核对逐文件摘要。给出 `LAU_RESOURCES` 后还检查整个 JSON 的字节数、SHA-256、内部修订和格式，调用实际后端握手。未提供时只生成后端 ZIP 和清单，不生成资源。更换资源修订时从 LAU 的已知提交按 [README](README.md#接入工作台) 重新导出，同步 [资源来源和摘要](tools/resources.json)。资源文件只随发行附件分发，不能把临时目录或词表提交到源码。最低工作台 1.1.0，后端 API 1.2，资源格式 1。握手同时提供 `riotCdn.manifests` 和 `riotCdn.pairs`。工作台按能力兼容旧单 GAME 和目录来源。
+[打包器](tools/package.mjs) 编译并回读 ZIP，核对逐文件摘要。给出 `LAU_RESOURCES` 后还检查整个 JSON 的字节数、SHA-256、内部修订和格式，调用实际后端握手。未提供时只生成后端 ZIP 和清单，不生成资源。更换资源修订时从 LAU 的已知提交按 [README](README.md#接入工作台) 重新导出，同步 [资源来源和摘要](tools/resources.json)。资源文件只随发行附件分发，不能把临时目录或词表提交到源码。最低工作台 1.1.0，后端 API 1.3，资源格式 1。握手同时提供 `riotCdn.manifests` 和 `riotCdn.pairs`。工作台按能力兼容旧单 GAME 和目录来源。
 
 同一次交付的三个文件位于 `release/`。
 
-- `lol-audio-unpack-web-<版本>-backend.zip` 包含整个 `dist/`，保留入口、Worker、WASM 和许可。打包器分别检查 `reader-worker` 和 `stream-worker`，带资源构建还检查握手中的 `riotCdn.pairs` 非空。
+- `lol-audio-unpack-web-<版本>-backend.zip` 包含整个 `dist/`，保留入口、Worker、WASM 和许可。打包器分别检查 `reader-worker` 和 `stream-worker`，带资源构建还检查握手中的 `riotCdn.pairs` 非空及 `delivery.zip`、`delivery.progress`、`delivery.partialZip`。
 - `lol-audio-unpack-web-<版本>-manifest.json` 记录仓库、提交、绑定版本、最低工作台、API、资源和 ZIP 摘要。提交为 null 仅用于本地预览。
 - `lau-resources-v1.json` 为清单对应的 LAU 导出原件。文件摘要和 JSON 中的 revision 分别核对。
 
@@ -31,6 +31,10 @@ Riot CDN 要求[站点响应头](../lol-audio-unpack-workbench/site/_headers)的
 2. 核对角色反置、主次版本不符、无效地址、取消和失败后重试。显式提供的 LCU 失败时保留当前来源。同 GAME 更换 LCU、换配音、切回目录后，旧位置和凭据失效。
 3. 文件输入不上传，打开不重下清单。记录检测、打开、详情、图像、重复查询和切换的请求数、字节数和索引内存。确认分片为 206、范围与内容正确，拒绝整包 200。关闭后检查 Worker 释放。
 4. 两个补丁分别追到具体事件、物理位置、播放结束以及落盘的原件、WAV 和 ZIP。按同一输入核对独立原件与解码结果。记录静音播放和设备实听各自的结果。对比性能时固定操作次序，区分首次和重复调用，装备列表与取图分开计时，也核对全部图标和完整导出耗时。
+5. 对照 [1.3 下载契约](../lol-audio-unpack-workbench/contract/v1/delivery.md)及[本仓类型](contract/v1/delivery.ts)。先核对配套静态包、契约包与七份类型，再分别接入新旧端，核对能力缺失和未请求部分交付时的完整包语义。实测跨英雄 500 个 WAV 中一个失败，自动下载 499 个有效音频和一份报告。回读成员顺序、路径、CRC、独立摘要，核对原件保留、全败、筛除、取消、切源、目录局部失败及归档失败。用中英文请求检查同一错误，页面和清单的说明随语言变化，错误码、位置、尝试次数和指定命名规则保持一致。固定包、网络与输入交替开关进度，比较耗时、请求、长任务、内存与释放。
+6. 清单 GET 和物理分片分别验证首次短读后恢复、持续短读、限流、永久错误及共享读者取消。用 16.24 的 `4149FE4D28F76484` 闭区间 `8789855–8797598` 回放 161 / 7,744 字节。确认最多三次，同批依赖同一失败分片的位置不重置预算。将受控响应与真实 CDN 结果分开记录。
+
+ZIP-01 本地配对用 RiotManifest `697d5c5` 的 `riotmanifest-3.0.0.tgz`，SHA-256 为 `6d33570d48466fdb7e1376b7aff732fb111f3e16f46531e47f7e0c6820742b26`。在独立源码归档内按锁安装，单独替换该模块后从完整入口打包并记录差异。它与公开包同名同版本。正式发行前需使用可锁定且实现相同策略的正式包，核对锁文件和上述物理请求数。不得把本机路径写入发行依赖。
 
 在浏览器选择真实客户端根目录，选定已安装的配音，等英雄或地图名单加载完成，再检索已知事件、试听和下载原件。启用目录记忆时刷新，核对配音和检索结果。记录浏览器报错，区分实际出声和静音播放、发起下载和写盘完成。
 
