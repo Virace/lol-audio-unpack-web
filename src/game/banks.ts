@@ -36,11 +36,31 @@ export function binPath(target: Target, skin: number) {
 // 一个查询持有一组物理包。经典和普通模式可共用 WAD，但各自读取本名对应的 BIN。
 export class Banks {
   private opened = new Map<string, Part>();
+  private voicePaths = new Map<string, string>();
   constructor(
     readonly catalog: Catalog,
     readonly files: Archives,
     readonly check: Check,
   ) {}
+
+  // 部分历史 GAME 的 BIN 写 en_US，语言 WAD 却以实际配音地区作为 VO 目录。
+  // 只查所选地区。两种布局并存或命中其他包时，不替调用方选择来源。
+  private voicePath(path: string) {
+    const known = this.voicePaths.get(path);
+    if (known) return known;
+    const { locale } = this.catalog.source;
+    const localized = path.replace(/^(ASSETS\/Sounds\/Wwise2016\/VO\/)en_US\//i, '$1' + locale + '/');
+    if (localized === path) return path;
+    const hits = this.files.find(localized);
+    if (
+      hits.length &&
+      (hits.length !== 1 || !hits[0].name.endsWith('.' + locale + '.wad.client') || this.files.find(path).length)
+    )
+      throw new Error('配音资源来源不唯一 · ' + path);
+    const resolved = hits.length ? localized : path;
+    this.voicePaths.set(path, resolved);
+    return resolved;
+  }
 
   async units(target: Target, skin: number) {
     this.check();
@@ -52,6 +72,9 @@ export class Banks {
     const bin = this.catalog.tools.events.parseBin(bytes);
     const units = bin.groups.flatMap((g) => g.bankUnits);
     if (!bin.complete || !units.length) throw new Error('未读到完整音频声明 · ' + path);
+    if (this.files.remote && this.catalog.source.locale !== 'en_US') {
+      for (const unit of units) unit.bankPath = unit.bankPath.map((path) => this.voicePath(path));
+    }
     return units;
   }
 
