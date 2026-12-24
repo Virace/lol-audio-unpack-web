@@ -8,12 +8,12 @@ import { digest, ResourceStore } from './storage';
 // 仅作候选，实际版本和配音必须通过检测取得。握手不查询版本服务。
 const manifests = [
   { version: '16.24.8469498', manifest_id: '71598DE0893FA296' },
-  { version: '16.24.8451217', manifest_id: '07080F7B5263FD9B' },
+  { version: '10.11.3233164', manifest_id: '0B0F3C271A92C902' },
 ];
 
 const pairs: ManifestPair[] = [
   { game: manifests[0], lcu: { version: '16.24.848.5056', manifest_id: '02E01938AE89B069' } },
-  { game: manifests[1], lcu: { version: '16.24.845.1217', manifest_id: '9818F6E1B6E39A41' } },
+  { game: manifests[1], lcu: { version: '10.11.322.2991', manifest_id: 'B7BB62282C6C68D2' } },
 ];
 export const candidates = { manifests, pairs };
 

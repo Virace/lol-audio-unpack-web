@@ -85,7 +85,7 @@ await workbench.ready;
 
 ### Riot CDN
 
-在“Riot CDN”里选版本，点“检测可用性”，选配音，再确认进入。首次可用时优先简体中文。随包候选取自 [EUW1 Windows 清单快照](https://github.com/Morilli/riot-manifests/tree/6f3882ccb145a6ac5fafee2dd53d241276ff95e4/LoL/EUW1/windows)，由后端逐份核对，可能被上游下架。同一游戏版本可以有多个组合。
+在“Riot CDN”里选版本，点“检测可用性”，选配音，再确认进入。首次可用时优先简体中文。[随包候选](src/cdn/sessions.ts)按 16.24、10.11 的顺序各提供一组 GAME 和 LCU，旧版工作台可选对应的单 GAME。候选取自 [EUW1 Windows 清单快照](https://github.com/Morilli/riot-manifests/tree/6f3882ccb145a6ac5fafee2dd53d241276ff95e4/LoL/EUW1/windows)，由后端逐份核对，可能被上游下架。
 
 支持[在线选版](../lol-audio-unpack-workbench/contract/v1/riot-cdn.md)的工作台在 `riotCdn.pairs` 非空时，从同源 `/audio-data/v1/versions.json` 读取游戏版本。首版随站附带固定表。后续更换供表方仍用同一路径和字段。工作台选好后只把两个 ID 交给后端检测。读表失败可重新展开，仍能用随包候选、手填或文件，当前来源不变。根目录 `/versions.json` 记录站点组成。
 
