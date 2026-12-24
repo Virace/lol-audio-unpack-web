@@ -28,17 +28,20 @@ export async function archive(
     contents.push(report.content);
   }
   if (entries.length >= 65535) throw new Error('ZIP 文件数量超出范围。');
-  const parts: Blob[] = [];
+  const parts: BlobPart[] = [];
+  // 直存条目计算 CRC 后会原样回传传入的字节。复用对应的不可变 Blob，
+  // 避免反复复制音频。若库改用新的缓冲，仍以实际回传的字节写入。
+  const original = new WeakMap<Uint8Array, Blob>();
   let bytes = 0;
   let complete = false;
   const zip = new Zip((error, data, final) => {
     if (error) throw error;
     bytes += data.length;
     if (bytes >= 0xffffffff) throw new Error('ZIP 超过 4 GiB。');
-    if (data.length) parts.push(new Blob([data]));
+    if (data.length) parts.push(original.get(data) ?? (data.length <= 1024 ? data : new Blob([data])));
     complete = final;
   });
-  // 每写完一个文件便释放相应成品引用，避免到最后同时持有全部输入和全部 ZIP 数据。
+  // 只保留归档使用的部分。小文件一次计算 CRC，大文件仍按块读取，随时可取消。
   contents.reverse();
   try {
     feedback.start('packing', files.length);
@@ -46,11 +49,19 @@ export async function archive(
       check();
       const entry = new ZipPassThrough(path);
       zip.add(entry);
-      for await (const chunk of contents.pop()!.stream()) {
+      const content = contents.pop()!;
+      if (content.size <= 1024 * 1024) {
+        const data = new Uint8Array(await content.arrayBuffer());
         check();
-        entry.push(chunk);
+        original.set(data, content);
+        entry.push(data, true);
+      } else {
+        for await (const chunk of content.stream()) {
+          check();
+          entry.push(chunk);
+        }
+        entry.push(new Uint8Array(), true);
       }
-      entry.push(new Uint8Array(), true);
       if (index < files.length) await feedback.advance();
     }
     feedback.start('finalizing', files.length);
