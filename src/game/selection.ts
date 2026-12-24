@@ -1,6 +1,7 @@
 import type { Position, TrackScope } from '../../contract/v1';
 import { skinIds } from './banks';
 import type { Catalog } from './catalog';
+import type { Check } from './archives';
 import { Listing } from './listing';
 
 export function scopeKey(scope: TrackScope) {
@@ -29,17 +30,18 @@ export class Selection {
   async use<T>(
     client: Catalog,
     item: Position,
-    check: () => void,
+    check: Check,
     run: (listing: Listing) => Promise<T>,
     active?: Listing,
+    partial = false,
   ) {
     check();
     const target = this.validate(client, item);
     if (active?.directory.stamp === item.stamp && active.directory.events) return run(active);
     // 旧凭据验证通过后，仍须从同一来源重建声明、核实媒体号、物理位置和首选事件。
-    const listing = await Listing.open(client, target, item.scope, check, true);
+    const listing = await Listing.open(client, target, item.scope, check, partial ? 'partial' : 'joint');
     try {
-      await listing.loadEvents(client, target);
+      await listing.loadEvents(client, target, check.signal);
       check();
       return await run(listing);
     } finally {

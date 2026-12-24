@@ -37,7 +37,9 @@ export type Onboard = {
   locale?: string;
   root: string;
 };
-export type StorageSetup = { action: 'output' | 'library'; root: string };
+export type StorageSetup =
+  | { action: 'output' | 'library'; root: string }
+  | { action: 'output'; root: string; onboarding: true; previous_root: string };
 
 export type Migration = ErrorRecord & {
   status?: 'running' | 'paused' | 'failed' | 'done';
@@ -93,10 +95,12 @@ export type Preferences = {
   speed: 0.5 | 0.75 | 1 | 1.5;
 };
 
-export type FavoriteScope = Omit<TrackScope, 'source_ref' | 'source_stamp'> & {
-  client: string;
-  locale: string;
-};
+/** 清单引用仅用于本次入库。服务端返回可离线使用的媒体库位置和收藏键。 */
+export type FavoriteScope = TrackScope & { locale: string } & (
+    | { client: string; source_ref?: never; source_stamp?: never }
+    | { library: string; source_ref?: never; source_stamp?: never }
+    | { source_ref: string; source_stamp: string; client?: never; library?: never }
+  );
 export type Favorite = Pick<RawTrack, 'id' | 'source' | 'asset_id' | 'lobby' | 'origin' | 'title'> & {
   key: string;
   scope: FavoriteScope;

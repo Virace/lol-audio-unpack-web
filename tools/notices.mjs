@@ -8,6 +8,8 @@ const files = [
   'node_modules/league-tools-web/dist/THIRD_PARTY_NOTICES.txt',
   'node_modules/lol-audio-event-semantics-web/LICENSE',
   'node_modules/lol-audio-event-semantics-web/NOTICE',
+  'node_modules/riotmanifest/dist/LICENSE',
+  'node_modules/riotmanifest/dist/THIRD_PARTY_NOTICES.txt',
   'node_modules/zstddec/LICENSE',
   vgm + 'LICENSE',
   vgm + 'THIRD_PARTY_NOTICES.md',

@@ -2,8 +2,7 @@ import type {
   AudioInfo,
   Backend,
   CallContext,
-  ChooseInput,
-  DirectPreview,
+  FamilySide,
   Position,
   Probe,
   RawTrack,
@@ -12,36 +11,30 @@ import type {
   PreviewSession,
 } from '../contract/v1';
 import { version } from '../package.json';
-import { createTools } from './game/archives';
-import { Catalog, type Target } from './game/catalog';
+import { ReadCache, readSignal } from './reads';
+import { guard, type Check } from './game/archives';
+import type { Catalog, Target } from './game/catalog';
 import { inspect, locateMedia, ownership, skinIds } from './game/banks';
 import { family, skinSharing } from './game/sharing';
-import { portrait, cover } from './game/art';
+import { cover } from './game/art';
 import { items, itemIcon } from './game/items';
-import { Files } from './game/files';
+import { candidates } from './cdn/sessions';
+import { cacheNotice, observed, stopReading } from './cdn/feedback';
+import { failure } from './cdn/transport';
+import { Sources } from './sources';
+import { image } from './portraits';
 import { Listing } from './game/listing';
 import { Selection, scopeKey } from './game/selection';
 import { download, invalid, InvalidDownload, prepare, samples, type Options } from './delivery/download';
+import { Feedback } from './delivery/feedback';
+import { result } from './delivery/report';
 import { preview } from './audio/preview';
 
-type Picker = (options: { mode: 'read' }) => Promise<FileSystemDirectoryHandle>;
-async function choose(input: ChooseInput) {
-  if (input.kind === 'drop') return input.handle;
-  const host = window as Window & { showDirectoryPicker?: Picker };
-  return host.showDirectoryPicker?.({ mode: 'read' });
+type Slot = { key: string; controller: AbortController; listing?: Listing };
+function discard(slot: Slot, reason: 'source' | 'closed' = 'source') {
+  stopReading(slot.controller, reason);
+  slot.listing?.close();
 }
-function isDirectory(value: unknown): value is FileSystemDirectoryHandle {
-  return (
-    !!value &&
-    typeof value === 'object' &&
-    'kind' in value &&
-    value.kind === 'directory' &&
-    'getDirectoryHandle' in value &&
-    typeof value.getDirectoryHandle === 'function'
-  );
-}
-
-type Slot = { key: string; listing?: Listing };
 const slotId = (target: Target, lobby?: boolean) => (lobby ? 'lobby/' : 'media/') + target.alias;
 const subjectId = (target: Target) => target.prime?.alias ?? target.alias;
 
@@ -52,10 +45,9 @@ export function createBackend(resources: Resources): Backend {
   const submitted = new Set<string>();
   const session = new Selection();
   const parameters = new WeakMap<RawTrack, AudioInfo>();
-  let choice: { ref: string; files: Files } | undefined;
-  let catalog: Catalog | undefined;
+  const sharing = new ReadCache<Target, FamilySide>(4);
+  const sources = new Sources(bundle.labels.classic_rift.zh, reset);
   let closed = false;
-  let generation = 0;
   let current: PreviewSession | undefined;
   // 普通、经典和两组大厅可以并行打开。离开英雄时释放已打开的容器，保留会话选择。
   const active = new Map<string, Slot>();
@@ -67,30 +59,29 @@ export function createBackend(resources: Resources): Backend {
   }
   function clearListings() {
     current?.release();
-    for (const slot of active.values()) slot.listing?.close();
+    for (const slot of active.values()) discard(slot, closed ? 'closed' : 'source');
     active.clear();
     subject = undefined;
   }
   function reset() {
-    generation++;
     clearListings();
     session.clear();
+    sharing.clear();
     submitted.clear();
-    catalog?.close();
-    catalog = undefined;
   }
   function source(ctx: CallContext) {
     check(ctx);
-    if (!catalog) throw new Error('请重新选择游戏目录。');
-    return catalog;
+    if (!sources.catalog) throw new Error('请重新选择游戏目录。');
+    return sources.catalog;
   }
-  function request(scope: TrackScope, ctx: CallContext) {
+  function request(scope: TrackScope, ctx: CallContext, background = false) {
+    ctx = observed(ctx, background);
     const client = source(ctx);
     client.validate(scope);
     const verify = () => {
       if (source(ctx) !== client) throw new DOMException('来源已变化。', 'AbortError');
     };
-    return { client, verify };
+    return { client, verify: guard(client.signal(ctx.signal), verify) };
   }
   function variant(client: Catalog, scope: TrackScope & { classic: string }) {
     const ordinary = client.target(scope);
@@ -111,24 +102,25 @@ export function createBackend(resources: Resources): Backend {
     for (const [id, slot] of active)
       if (!lobbies.has(id)) {
         current?.release();
-        slot.listing?.close();
+        discard(slot);
         active.delete(id);
       }
   }
   function reserve(target: Target, scope: TrackScope, ctx: CallContext) {
     const id = slotId(target, scope.lobby);
-    const slot: Slot = { key: scopeKey(scope) };
+    const slot: Slot = { key: scopeKey(scope), controller: new AbortController() };
     const previous = active.get(id);
     if (previous) {
       current?.release();
-      previous.listing?.close();
+      discard(previous);
     }
     active.set(id, slot);
     const verify = () => {
       check(ctx);
       if (active.get(id) !== slot) throw new DOMException('当前查询已切换。', 'AbortError');
     };
-    return { slot, verify };
+    const signal = source(ctx).signal(ctx.signal, slot.controller.signal);
+    return { slot, verify: guard(signal, verify) };
   }
   function activeListing(scope: TrackScope, ctx: CallContext) {
     const client = source(ctx);
@@ -140,7 +132,12 @@ export function createBackend(resources: Resources): Backend {
       check(ctx);
       if (active.get(id) !== slot) throw new DOMException('当前查询已切换。', 'AbortError');
     }
-    return { client, target, listing: slot.listing, verify };
+    return {
+      client,
+      target,
+      listing: slot.listing,
+      verify: guard(client.signal(ctx.signal, slot.controller.signal), verify),
+    };
   }
   function locate(item: Position, ctx: CallContext) {
     const { listing, verify } = activeListing(item.scope, ctx);
@@ -148,11 +145,11 @@ export function createBackend(resources: Resources): Backend {
     return {
       ...clip,
       verify,
-      async read() {
+      async read(signal?: AbortSignal) {
         verify();
         await clip.verifySource();
         verify();
-        const bytes = await clip.read();
+        const bytes = await clip.read(signal ? readSignal(verify.signal, signal) : verify.signal);
         verify();
         return bytes;
       },
@@ -164,34 +161,43 @@ export function createBackend(resources: Resources): Backend {
     return {
       client,
       bundle,
+      language: ctx.language,
       session,
       active: (item: Position) => active.get(slotId(client.target(item.scope), item.scope.lobby))?.listing,
-      check() {
+      check: guard(client.signal(ctx.signal), () => {
         if (source(ctx) !== client) throw new DOMException('来源已变化。', 'AbortError');
-      },
+      }),
     };
   }
 
   async function previewDelivery(input: Options, ctx: CallContext) {
+    ctx = observed(ctx);
     const options = structuredClone(input);
     const error = invalid(options);
     if (error) throw Object.assign(new Error(error.error ?? '导出选项无效。'), error);
-    return prepare(job(ctx), options);
+    const task = job(ctx);
+    const feedback = new Feedback(ctx, task.check);
+    const plan = await prepare(task, options, feedback);
+    task.check();
+    return plan;
   }
 
   return {
     async describe(ctx) {
       check(ctx);
       return {
-        api: { major: 1, minor: 0 },
+        api: { major: 1, minor: 3 },
         backend: { name: 'LAU WASM', version },
         resources: { format: bundle.format, revision: bundle.revision },
         capabilities: {
+          riotCdn: structuredClone(candidates),
           sources: ['game'],
           targets: ['champion', 'map', 'item'],
           selection: 'session',
           features: [
             'browserPreferences',
+            'prepareSource',
+            'readProgress',
             'bookmarks',
             'exportPreview',
             'lobby',
@@ -215,6 +221,8 @@ export function createBackend(resources: Resources): Backend {
             samples: [...samples],
             multiple: true,
             zip: true,
+            progress: true,
+            partialZip: true,
           },
         },
       };
@@ -224,62 +232,43 @@ export function createBackend(resources: Resources): Backend {
       if (revision !== bundle.revision) throw new Error('业务资料版本已变化，请重新加载。');
       return structuredClone(bundle);
     },
+    async inspectManifest(input, ctx) {
+      check(ctx);
+      return sources.inspect(input, ctx);
+    },
     async chooseSource(input, ctx) {
       check(ctx);
-      const before = ++generation;
-      let root: unknown;
-      try {
-        root = await choose(input);
-      } catch (error) {
-        check(ctx);
-        if (error instanceof DOMException && error.name === 'AbortError') return { status: 'cancelled' };
-        return { status: 'unavailable' };
-      }
+      return sources.choose(input, ctx);
+    },
+    async prepareSource(input, ctx) {
       check(ctx);
-      if (before !== generation) return { status: 'expired' };
-      if (!isDirectory(root)) return { status: input.kind === 'pick' ? 'unsupported' : 'invalid' };
-      const files = new Files();
-      await files.scan(root);
+      return sources.prepare(input, ctx);
+    },
+    async preparedPortrait(input, ctx) {
       check(ctx);
-      if (before !== generation) return { status: 'expired' };
-      const locales = files.locales();
-      reset();
-      choice = { files, ref: crypto.randomUUID() };
-      return { status: 'chosen', source_ref: choice.ref, locales };
+      return sources.preparedPortrait(input, ctx);
+    },
+    async discardPreparation({ preparation }, ctx) {
+      check(ctx);
+      sources.discard(preparation);
     },
     async open(input, ctx) {
       check(ctx);
-      if (!choice || choice.ref !== input.source_ref) throw new Error('请选择游戏目录。');
-      reset();
-      const { files, ref } = choice;
-      const before = generation;
-      const next = new Catalog(await createTools(), files);
-      try {
-        const verify = () => {
-          check(ctx);
-          if (before !== generation) throw new Error('来源已变化。');
-        };
-        verify();
-        const opened = await next.connect(ref, input.locale, bundle.labels.classic_rift.zh, verify);
-        verify();
-        catalog = next;
-        return opened;
-      } catch (error) {
-        next.close();
-        throw error;
-      }
+      return sources.open(input, ctx);
     },
     async details(scope, ctx) {
+      ctx = observed(ctx);
       const client = source(ctx);
       const target = client.target(scope);
       // 联合浏览会在 familyMedia 同时查询两侧的带皮肤详情，不能使刚分配的凭据失效。
       if (!scope.skin_ids) clearListings();
       switchTo(target);
-      const details = await client.details(target);
+      const details = await client.details(target, client.signal(ctx.signal));
       if (source(ctx) !== client || subject !== subjectId(target)) throw new Error('对象已变化。');
       return structuredClone(details);
     },
     async media(scope, ctx) {
+      ctx = observed(ctx);
       const client = source(ctx);
       const target = client.target(scope);
       const key = scopeKey(scope);
@@ -290,15 +279,17 @@ export function createBackend(resources: Resources): Backend {
         previous.listing &&
         scope.known_stamp === previous.listing.directory.stamp &&
         (!scope.with_events || previous.listing.directory.events)
-      )
+      ) {
+        if (client.remote) cacheNotice(ctx.signal, scope.lobby ? 'LCU' : 'GAME');
         return { unchanged: true, stamp: scope.known_stamp };
+      }
       if (!scope.lobby) replaceMedia(scope);
       const { slot, verify: checkListing } = reserve(target, scope, ctx);
       const listing = await Listing.open(client, target, scope, checkListing);
       try {
         checkListing();
         if (scope.with_events) {
-          await listing.loadEvents(client, target);
+          await listing.loadEvents(client, target, checkListing.signal);
           checkListing();
         }
         slot.listing = listing;
@@ -333,7 +324,18 @@ export function createBackend(resources: Resources): Backend {
         const { client, verify } = request(scope, ctx);
         const target = client.target(scope);
         if (target.map || !target.id) return { shared: {}, independent: {} };
-        return structuredClone(await inspect(client, target, verify, (banks) => skinSharing(banks, target)));
+        const read = (check: Check) => inspect(client, target, check, (banks) => skinSharing(banks, target));
+        if (!client.remote) return structuredClone((await read(verify)).sharing);
+        // Target 绑定本次清单、配音和英雄。共享关系不依赖传入的皮肤，只有完整结果才可复用。
+        if (sharing.ready(target)) cacheNotice(verify.signal, 'GAME');
+        const result = await sharing.get(
+          target,
+          verify.signal,
+          (shared) => read(guard(shared, () => client.validate(scope))),
+          (side) => side.skins.every(({ skin }) => Array.isArray(side.sharing.independent[skin])),
+        );
+        verify();
+        return structuredClone(result.sharing);
       },
       async skinFamily(scope, ctx) {
         const { client, verify } = request(scope, ctx);
@@ -341,7 +343,9 @@ export function createBackend(resources: Resources): Backend {
         return structuredClone(await inspect(client, classic, verify, (banks) => family(banks, classic)));
       },
       async familyMedia(input, ctx) {
-        const { client } = request(input, ctx);
+        ctx = observed(ctx);
+        const client = source(ctx);
+        client.validate(input);
         const classic = variant(client, input);
         if (!input.champion_skins?.length || !input.classic_skins?.length) throw new Error('请选择两侧的皮肤。');
         const { source_ref, source_stamp, locale } = input;
@@ -354,17 +358,17 @@ export function createBackend(resources: Resources): Backend {
         replaceMedia(first, second);
         const a = reserve(ordinary, first, ctx),
           b = reserve(classic, second, ctx);
-        const checkBoth = () => {
+        const checkBoth = guard(readSignal(a.verify.signal, b.verify.signal), () => {
           a.verify();
           b.verify();
-        };
-        const left = await Listing.open(client, ordinary, first, checkBoth, true);
+        });
+        const left = await Listing.open(client, ordinary, first, checkBoth, 'joint');
         let right: Listing | undefined;
         try {
-          right = await Listing.open(client, classic, second, checkBoth, true);
-          const events = await left.loadEvents(client, ordinary);
+          right = await Listing.open(client, classic, second, checkBoth, 'joint');
+          const events = await left.loadEvents(client, ordinary, checkBoth.signal);
           checkBoth();
-          const other = await right.loadEvents(client, classic);
+          const other = await right.loadEvents(client, classic, checkBoth.signal);
           await Listing.compare(left, right, checkBoth);
           checkBoth();
           a.slot.listing = left;
@@ -394,16 +398,16 @@ export function createBackend(resources: Resources): Backend {
         return inspect(client, target, verify, (banks) => locateMedia(banks, target, id, scope.category));
       },
       async portrait(scope, ctx) {
-        const { client, verify } = request(scope, ctx);
-        const image = await portrait(client, scope);
+        const { verify } = request(scope, ctx, true);
+        const result = await image(ctx, () => sources.portrait(scope, verify.signal));
         verify();
-        return image;
+        return result;
       },
       async cover(scope, ctx) {
-        const { client, verify } = request(scope, ctx);
-        const image = await cover(client, scope);
+        const { client, verify } = request(scope, ctx, scope.skin_art === 'loading' || scope.skin_art === 'tile');
+        const result = await image(ctx, () => cover(client, scope, verify.signal));
         verify();
-        return image;
+        return result;
       },
       async items(input, ctx) {
         const { client, verify } = request(input, ctx);
@@ -413,8 +417,8 @@ export function createBackend(resources: Resources): Backend {
         const current = slot?.key === scopeKey(scope) && slot.listing;
         const listing = current || (await Listing.open(client, target, scope, verify));
         try {
-          await listing.loadEvents(client, target);
-          const result = await items(client, listing.directory);
+          await listing.loadEvents(client, target, verify.signal);
+          const result = await items(client, listing.directory, verify.signal);
           verify();
           if (current && slot !== active.get(slotId(target)))
             throw new DOMException('装备目录已变化。', 'AbortError');
@@ -424,20 +428,22 @@ export function createBackend(resources: Resources): Backend {
         }
       },
       async itemIcon(input, ctx) {
-        const { client, verify } = request(input, ctx);
-        const image = await itemIcon(client, input.id);
+        const { client, verify } = request(input, ctx, true);
+        const result = await image(ctx, () => itemIcon(client, input.id, verify.signal));
         verify();
-        return image;
+        return result;
       },
       async relations(scope, ctx) {
+        ctx = observed(ctx);
         const { client, target, listing, verify } = activeListing(scope, ctx);
-        const events = await listing.loadEvents(client, target);
+        const events = await listing.loadEvents(client, target, verify.signal);
         verify();
         const { stamp, warnings } = listing.directory;
         return structuredClone({ stamp, events, warnings });
       },
       async parameters({ scope, stamp, items, save }, ctx) {
-        const { listing, verify } = activeListing(scope, ctx);
+        ctx = observed(ctx, true);
+        const { client, listing, verify } = activeListing(scope, ctx);
         if (stamp !== listing.directory.stamp) throw new Error('媒体目录已失效，请刷新。');
         if (save) throw new Error('浏览器模式不支持自动入库。');
         if (items.length < 1 || items.length > 16) throw new Error('请一次查询 1 至 16 个位置。');
@@ -446,16 +452,38 @@ export function createBackend(resources: Resources): Backend {
         for (const item of items) {
           try {
             const clip = locate({ ...item, scope, stamp }, ctx);
-            if (clip.track.fragment) throw new Error('这是预加载片段，请选择完整来源。');
+            if (clip.track.fragment) {
+              const error =
+                ctx.language === 'en'
+                  ? 'Select the complete audio. This is a prefetch fragment.'
+                  : '这是预加载片段，请选择完整来源。';
+              results.push({ error });
+              continue;
+            }
             let info = parameters.get(clip.track);
+            if (info && client.remote) cacheNotice(verify.signal, scope.lobby ? 'LCU' : 'GAME');
             if (!info) {
               const decoder = await import('./audio/decode');
               info = await decoder.parameters(await clip.read(), clip.filename);
               parameters.set(clip.track, info);
             }
             results.push({ ...info });
-          } catch (error) {
-            results.push({ error: (error as Error).message });
+          } catch (cause) {
+            verify();
+            let error = ctx.language === 'en' ? 'Could not read the audio parameters.' : '无法读取音频参数。';
+            if (
+              client.remote &&
+              cause instanceof Error &&
+              'error_code' in cause &&
+              (cause.error_code === 'expired' || cause.error_code === 'unavailable')
+            )
+              error = failure(cause.error_code, ctx.language, scope.lobby ? 'LCU' : 'GAME').message;
+            else if (cause instanceof DOMException && cause.name === 'NotAllowedError')
+              error =
+                ctx.language === 'en'
+                  ? 'Cannot read the game folder. Check read access.'
+                  : '无法读取游戏目录，请检查读取权限。';
+            results.push({ error });
           }
           verify();
         }
@@ -463,6 +491,7 @@ export function createBackend(resources: Resources): Backend {
       },
     },
     openPreview({ item, save }, ctx) {
+      ctx = observed(ctx);
       if (save) throw new Error('浏览器模式不支持自动入库。');
       const task = job(ctx);
       const position = structuredClone(item);
@@ -473,16 +502,18 @@ export function createBackend(resources: Resources): Backend {
       if (local?.track.fragment) throw new Error(fragment);
       const read =
         local?.read ??
-        (() =>
-          session.use(task.client, position, task.check, async (listing) => {
+        ((signal: AbortSignal) => {
+          const check = guard(readSignal(signal, task.check.signal), task.check);
+          return session.use(task.client, position, check, async (listing) => {
             const clip = listing.locate({ ...position, stamp: listing.directory.stamp });
             if (clip.track.fragment) throw new Error(fragment);
             await clip.verifySource();
-            task.check();
-            const data = await clip.read();
-            task.check();
+            check();
+            const data = await clip.read(check.signal);
+            check();
             return data;
-          }));
+          });
+        });
       current?.release();
       current = preview(position.id + (position.scope.lobby ? '.ogg' : '.wem'), read, ctx.signal, () => {
         current = undefined;
@@ -491,32 +522,36 @@ export function createBackend(resources: Resources): Backend {
     },
     previewDelivery,
     async deliver(input, ctx) {
+      ctx = observed(ctx);
       check(ctx);
       if (input.target !== 'download') return { status: 'unsupported' };
       if (!input.submission || submitted.has(input.submission)) return { status: 'expired' };
-      const options: DirectPreview = structuredClone(input);
+      const options: Options = structuredClone(input);
       options.naming_language ??= ctx.language;
       const error = invalid(options);
       if (error) return error;
       const task = job(ctx);
+      const feedback = new Feedback(ctx, task.check);
       submitted.add(input.submission);
       let plan;
       try {
-        plan = await prepare(task, options, true);
+        plan = await prepare(task, options, feedback, true);
       } catch (error) {
         task.check();
         if (error instanceof InvalidDownload) return { status: 'invalid', error: error.message };
         throw error;
       }
       task.check();
+      const { files, failures = [], skipped } = plan;
+      if (plan.content) download(plan);
+      if (options.allowPartial) return result(files.length, failures, skipped, plan.report);
       if (!plan.content) return { status: 'invalid', error: '当前选择没有可导出的文件。' };
-      download(plan);
       return { status: 'download_started', count: 1 };
     },
     close() {
       closed = true;
       reset();
-      choice = undefined;
+      sources.close();
     },
   };
 }

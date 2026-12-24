@@ -1,6 +1,6 @@
 import type { BankUnit, EntryWindow, MediaArchive, MediaRecord } from 'league-tools-web';
 import type { LocationHit, Owner, RawTrack, Skin } from '../../contract/v1';
-import type { Archives, Origin } from './archives';
+import type { Archives, Check, Origin } from './archives';
 import type { Catalog, Target } from './catalog';
 import { eventBank } from './events';
 
@@ -26,29 +26,76 @@ type Part = {
 };
 export type Group = { skins: number[]; units: BankUnit[] };
 
+export function binPath(target: Target, skin: number) {
+  const alias = target.alias.toLowerCase();
+  return target.map
+    ? 'data/maps/shipping/' + alias + '/' + alias + '.bin'
+    : 'data/characters/' + alias + '/skins/skin' + skin + '.bin';
+}
+
 // 一个查询持有一组物理包。经典和普通模式可共用 WAD，但各自读取本名对应的 BIN。
 export class Banks {
   private opened = new Map<string, Part>();
+  private voicePaths = new Map<string, string>();
+  private closed = false;
   constructor(
     readonly catalog: Catalog,
     readonly files: Archives,
-    readonly check: () => void,
+    readonly check: Check,
   ) {}
+
+  // 部分历史 GAME 的 BIN 写 en_US，语言 WAD 却以实际配音地区作为 VO 目录。
+  // 只查所选地区。两种布局并存或命中其他包时，不替调用方选择来源。
+  private voicePath(path: string) {
+    const known = this.voicePaths.get(path);
+    if (known) return known;
+    const { locale } = this.catalog.source;
+    const localized = path.replace(/^(ASSETS\/Sounds\/Wwise2016\/VO\/)en_US\//i, '$1' + locale + '/');
+    if (localized === path) return path;
+    const hits = this.files.find(localized);
+    if (
+      hits.length &&
+      (hits.length !== 1 || !hits[0].name.endsWith('.' + locale + '.wad.client') || this.files.find(path).length)
+    )
+      throw new Error('配音资源来源不唯一 · ' + path);
+    const resolved = hits.length ? localized : path;
+    this.voicePaths.set(path, resolved);
+    return resolved;
+  }
 
   async units(target: Target, skin: number) {
     this.check();
-    const alias = target.alias.toLowerCase();
-    const path = target.map
-      ? 'data/maps/shipping/' + alias + '/' + alias + '.bin'
-      : 'data/characters/' + alias + '/skins/skin' + skin + '.bin';
-    const { wad, entry } = this.files.unique(path);
-    if (entry.size > maxBytes) throw new Error('BIN 超出读取范围。');
-    const bytes = await wad.readEntry(entry);
+    const path = binPath(target, skin);
+    const hit = this.files.unique(path);
+    if (hit.entry.size > maxBytes) throw new Error('BIN 超出读取范围。');
+    const read = async (signal: AbortSignal) => {
+      const bytes = await this.files.asset(hit, signal);
+      signal.throwIfAborted();
+      const bin = this.catalog.tools.events.parseBin(bytes);
+      const units = bin.groups.flatMap((g) => g.bankUnits);
+      if (!bin.complete || !units.length) throw new Error('未读到完整音频声明 · ' + path);
+      return units;
+    };
+    // 只保留同一清单内的英雄声明。分类、历史 VO 路径和可用位置仍在每次查询的 WAD 中核对。
+    const units =
+      this.files.remote && !target.map
+        ? await this.catalog.declarations.get(
+            path,
+            this.check.signal,
+            read,
+            (rows) =>
+              rows.length <= 100 &&
+              rows.reduce((count, row) => count + row.events.length + row.bankPath.length, 0) <= 1200,
+          )
+        : await read(this.check.signal);
     this.check();
-    const bin = this.catalog.tools.events.parseBin(bytes);
-    const units = bin.groups.flatMap((g) => g.bankUnits);
-    if (!bin.complete || !units.length) throw new Error('未读到完整音频声明 · ' + path);
-    return units;
+    if (!this.files.remote || this.catalog.source.locale === 'en_US') return units;
+    return units.map((unit) => ({ ...unit, bankPath: unit.bankPath.map((path) => this.voicePath(path)) }));
+  }
+
+  prefetch(target: Target, ids: number[]) {
+    const paths = ids.map((skin) => binPath(target, skin)).filter((path) => !this.catalog.declarations.has(path));
+    return this.files.prefetch(paths);
   }
 
   private async group(target: Target, skin: number, category?: string): Promise<Group> {
@@ -60,6 +107,7 @@ export class Banks {
 
   async groups(target: Target, ids: number[], category?: string) {
     const groups = new Map<string, Group>();
+    if (ids.length > 1) await this.prefetch(target, ids);
     for (const skin of ids) {
       const value = await this.group(target, skin, category);
       const key = ids.length > 1 ? JSON.stringify(value.units) : '';
@@ -71,7 +119,7 @@ export class Banks {
   }
 
   async allClaims(target: Target, category?: string) {
-    const ids = target.map ? [0] : await this.catalog.skinNumbers(target);
+    const ids = target.map ? [0] : await this.catalog.skinNumbers(target, this.check.signal);
     const paths = new Map<string, Set<number>>();
     for (const skin of ids) addClaims(paths, await this.group(target, skin, category));
     return paths;
@@ -82,32 +130,31 @@ export class Banks {
     const key = hit.name + '/' + hit.entry.pathHash;
     const found = this.opened.get(key);
     if (found) return found;
-    const input = await hit.wad.openEntry(hit.entry);
+    const input = await this.files.window(hit);
     const { media } = this.catalog.tools;
-    const archive = await (/\.wpk$/i.test(hit.path) ? media.openWpk(input) : media.openBnk(input)).catch(
-      (error) => {
-        input.close();
-        throw error;
-      },
-    );
-    const part: Part = { name: hit.name, archive, input, records: archive.files, damaged: new Set() };
-    if ('hasData' in archive) {
-      if (!archive.hasData && archive.files.length) {
-        archive.close();
-        input.close();
-        throw new Error('媒体库缺少 DATA · ' + hit.path);
+    let archive: MediaArchive | undefined;
+    try {
+      this.check();
+      const opened = await (/\.wpk$/i.test(hit.path) ? media.openWpk(input) : media.openBnk(input));
+      archive = opened;
+      this.check();
+      // 并行读取中另一条失败时，本次查询可能先于窗口关闭。共享 WAD 不负责保管这些窗口。
+      if (this.closed) throw new DOMException('查询已关闭。', 'AbortError');
+      const part: Part = { name: hit.name, archive, input, records: archive.files, damaged: new Set() };
+      if ('hasData' in opened) {
+        if (!opened.hasData && opened.files.length) throw new Error('媒体库缺少 DATA · ' + hit.path);
+        for (const issue of opened.recoveryIssues) part.damaged.add(issue.offset);
+      } else {
+        if (!opened.complete) throw new Error('媒体目录不完整 · ' + hit.path);
+        part.records = archive.files.filter((r) => r.filename?.toLowerCase() === r.id + '.wem');
       }
-      for (const issue of archive.recoveryIssues) part.damaged.add(issue.offset);
-    } else {
-      if (!archive.complete) {
-        archive.close();
-        input.close();
-        throw new Error('媒体目录不完整 · ' + hit.path);
-      }
-      part.records = archive.files.filter((r) => r.filename?.toLowerCase() === r.id + '.wem');
+      this.opened.set(key, part);
+      return part;
+    } catch (error) {
+      archive?.close();
+      input.close();
+      throw error;
     }
-    this.opened.set(key, part);
-    return part;
   }
 
   // 经典专页比对时可能用到所有普通款，完成后只保留选中位置的容器。
@@ -121,6 +168,7 @@ export class Banks {
   }
 
   close() {
+    this.closed = true;
     this.releaseExcept(new Set());
     this.files.close();
   }
@@ -129,10 +177,10 @@ export class Banks {
 export async function inspect<T>(
   catalog: Catalog,
   target: Target,
-  check: () => void,
+  check: Check,
   read: (banks: Banks) => Promise<T>,
 ) {
-  const banks = new Banks(catalog, await catalog.archives(target), check);
+  const banks = new Banks(catalog, await catalog.archives(target, check.signal), check);
   try {
     check();
     const result = await read(banks);
@@ -162,7 +210,7 @@ export function depth(skin: Skin) {
 }
 
 export async function ownership(banks: Banks, target: Target, selected: number[]): Promise<Owner[]> {
-  const { skins } = await banks.catalog.details(target);
+  const { skins } = await banks.catalog.details(target, banks.check.signal);
   if (!target.id || !selected.every((n) => skins.some((s) => s.skin === n))) throw new Error('无法核实皮肤归属。');
   const paths = new Set<string>();
   const references = new Map<string, { level: number; id: number; category: string }[]>();

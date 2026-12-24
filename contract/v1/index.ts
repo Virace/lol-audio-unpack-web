@@ -15,9 +15,13 @@ import type {
   TrackScope,
 } from './operations';
 import type { PreviewCapabilities, PreviewInput, PreviewSession } from './playback';
+import type { DeliveryFailure, DeliveryProgress, DeliveryReport } from './delivery';
+import type { PreparedPortraitInput, PreparedSource, ReadProgress, ReadTrace } from './reading';
 
 export type * from './operations';
 export type * from './playback';
+export type * from './delivery';
+export type * from './reading';
 
 export type Language = 'zh' | 'en';
 export interface Cancellation {
@@ -31,10 +35,21 @@ export interface CallContext {
   language: Language;
   request_id: string;
   signal: Cancellation;
+  /** 1.3，delivery.progress。仅当前预览或下载有效，不随业务参数跨线程传送。 */
+  onProgress?: (event: DeliveryProgress) => void;
+  /** readProgress。只报告本调用的读取，终态以返回值或异常为准。 */
+  onReadProgress?: (event: ReadProgress) => void;
+  /** readProgress。可选的脱敏物理读取记录，与展示进度独立。 */
+  onReadTrace?: (event: ReadTrace) => void;
+  /** prepareSource。仅正式 open 使用，不能写入 OpenInput 或保存到偏好。 */
+  preparation?: string;
 }
 
 export type Feature =
   | 'browserPreferences'
+  | 'readProgress'
+  | 'prepareSource'
+  /** @deprecated 早期浏览器提供方可能仍声明此项，工作台忽略该值。 */
   | 'bookmarks'
   | 'profile'
   | 'setup'
@@ -68,6 +83,8 @@ export type Feature =
   | 'retry';
 
 export interface Capabilities {
+  /** 1.1 提供单 GAME。1.2 另声明 pairs 时支持成对检测。空数组表示只接收手动输入。 */
+  riotCdn?: { manifests: ManifestEntry[]; pairs?: ManifestPair[] };
   sources: ('game' | 'library')[];
   targets: ('champion' | 'map' | 'item')[];
   selection: 'listing' | 'session';
@@ -79,6 +96,9 @@ export interface Capabilities {
     multiple?: boolean;
     /** 支持整批预览、命名、独有筛选和 ZIP 下载。 */
     zip?: boolean;
+    /** 1.3，独立协商，均依赖 zip。 */
+    progress?: boolean;
+    partialZip?: boolean;
   };
   features?: Feature[];
 }
@@ -116,7 +136,21 @@ export type Authorization =
   | ({
       status: 'cancelled' | 'denied' | 'revoked' | 'unsupported' | 'invalid' | 'unavailable' | 'expired';
     } & ErrorRecord);
-export type OpenInput = { source_ref: string; locale?: string };
+export type ManifestEntry = { manifest_id: string; version: string };
+export type ManifestPair = { game: ManifestEntry; lcu: ManifestEntry };
+export type ManifestPart = { manifest_id: string } | { file: Uint8Array<ArrayBuffer> };
+/** 省略 LCU 时使用 1.1 的顶层单份输入。成对输入中每个角色独立使用 ID 或文件。 */
+export type ManifestInput = (ManifestPart | { game: ManifestPart; lcu: ManifestPart }) & {
+  bundle_url?: string;
+};
+/** 顶层身份始终属于 GAME。成对请求必须回传 lcu，source_ref 绑定整个来源。 */
+export type ManifestChoice = ManifestEntry & {
+  lcu?: ManifestEntry;
+  source_ref: string;
+  locales: string[];
+  locale?: string;
+};
+export type OpenInput = { source_ref: string; locale?: string; kind?: 'cdn' };
 export type Opened = Omit<LocalSource, 'scope'> & { source_ref: string };
 export type Position = SelectionItem & { stamp: string };
 export type DirectDelivery = {
@@ -132,13 +166,22 @@ export type DirectDelivery = {
   unique_only?: boolean;
   filename?: string;
   zip?: boolean;
+  /** 1.3，仅 download 且 delivery.partialZip 时，预览与提交同时显式请求部分交付。 */
+  allowPartial?: boolean;
   submission: string;
 };
 export type DirectPreview = Omit<DirectDelivery, 'submission'>;
-export type DeliveryPreview = { files: Filename[]; archive?: string; skipped: number };
+export type DeliveryPreview = {
+  files: Filename[];
+  archive?: string;
+  skipped: number;
+  /** 可隔离的规划失败。交付结果另给最终全集。 */
+  failures?: DeliveryFailure[];
+};
 export type DeliveryInput = DirectDelivery | { target: 'task'; task: StartQuery };
 export type DeliveryResult =
-  | { status: 'download_started'; count: number }
+  | { status: 'download_started'; count: number; outcome?: undefined }
+  | DeliveryReport
   | {
       status: 'written';
       count: number;
@@ -165,12 +208,18 @@ export type Extensions<Binary = Uint8Array> = {
 export interface Backend<Binary = Uint8Array> {
   describe(context: CallContext): Promise<Description>;
   resources(input: { revision: string }, context: CallContext): Promise<Resources>;
+  /** 仅在 riotCdn 声明时调用。检测保留原来源，open 成功后才切换。 */
+  inspectManifest?(input: ManifestInput, context: CallContext): Promise<ManifestChoice>;
   /** 没有本机 setup 时必需。直接在点击或释放拖放的事件中调用。 */
   chooseSource?(input: ChooseInput, context: CallContext): Promise<SourceChoice | Authorization>;
   continueAction?(
     input: Continuation,
     context: CallContext,
   ): Promise<SourceChoice | DeliveryResult | Authorization>;
+  /** 预备候选名单，保留当前目录和试听。候选句柄仅用于读图、确认或释放。 */
+  prepareSource?(input: OpenInput, context: CallContext): Promise<PreparedSource>;
+  preparedPortrait?(input: PreparedPortraitInput, context: CallContext): Promise<Binary>;
+  discardPreparation?(input: { preparation: string }, context: CallContext): Promise<void>;
   open(input: OpenInput, context: CallContext): Promise<Opened>;
   details(input: TrackScope, context: CallContext): Promise<Details>;
   media(input: MediaQuery, context: CallContext): Promise<Directory | { unchanged: true; stamp: string }>;

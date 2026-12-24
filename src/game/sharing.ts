@@ -2,6 +2,7 @@ import type { BankUnit } from 'league-tools-web';
 import type { FamilySide, RawTrack, Skin, SkinFamily, SkinLink, SkinSharing, TrackScope } from '../../contract/v1';
 import { Banks, claims, depth, inspect, kind, maxBytes, mediaPath, pathsOf, skinIds } from './banks';
 import type { Catalog, Target } from './catalog';
+import { readInOrder, type Check } from './archives';
 
 type Declaration = { paths: Set<string>; banks: Set<string>; events: Set<string> };
 type Audio = { source: string; id: number; bytes: number; read: () => Promise<Uint8Array> };
@@ -30,30 +31,37 @@ async function digest(item: Audio) {
 
 // 同一个物理位置直接复用。只有异位且等长的候选才需要读取原件。
 class AudioIndex {
-  private parts = new Map<string, Audio[]>();
+  private parts = new Map<string, Promise<Audio[]>>();
   private hashes = new Map<Audio, string>();
   constructor(readonly banks: Banks) {}
 
-  async bank(path: string) {
+  bank(path: string) {
     const key = path.toLowerCase();
     let positions = this.parts.get(key);
     if (!positions) {
-      const { name, archive, records, damaged } = await this.banks.open(this.banks.files.unique(path));
-      if (
-        damaged.size ||
-        records.some((r) => !r.length) ||
-        new Set(records.map((r) => r.id)).size !== records.length
-      )
-        throw new Error('无法核实媒体位置 · ' + path);
-      positions = records.map((r) => ({
-        source: name + '/' + path,
-        id: r.id,
-        bytes: r.length,
-        read: () => archive.readWem(r),
-      }));
+      positions = this.load(path).catch((error) => {
+        this.parts.delete(key);
+        throw error;
+      });
       this.parts.set(key, positions);
     }
     return positions;
+  }
+
+  private async load(path: string): Promise<Audio[]> {
+    const { name, archive, records, damaged } = await this.banks.open(this.banks.files.unique(path));
+    if (
+      damaged.size ||
+      records.some((r) => !r.length) ||
+      new Set(records.map((r) => r.id)).size !== records.length
+    )
+      throw new Error('无法核实媒体位置 · ' + path);
+    return records.map((r) => ({
+      source: name + '/' + path,
+      id: r.id,
+      bytes: r.length,
+      read: () => archive.readWem(r),
+    }));
   }
 
   async positions(paths: Iterable<string>) {
@@ -108,6 +116,7 @@ async function independent(index: AudioIndex, skins: Skin[], declared: Map<numbe
       claims.set(path, numbers);
     }
   }
+  const checks: { path: string; owner: number }[] = [];
   for (const [path, numbers] of claims) {
     if (numbers.includes(0) || /\/Base\/|_Base_/i.test(path)) continue;
     const match = /(?:\/|_)Skin(\d+)(?:\/|_)/i.exec(path);
@@ -123,13 +132,22 @@ async function independent(index: AudioIndex, skins: Skin[], declared: Map<numbe
       }
       owner = roots[0].skin;
     }
+    checks.push({ path, owner });
+  }
+  // 小型 VO 音频库常连续存放，先按绑定给出的区间合并。大容器仍只读取核实位置所需的目录。
+  await index.banks.files.prefetch(
+    checks.map(({ path }) => path),
+    'small',
+  );
+  await readInOrder(index.banks.files.remote, checks, async ({ path, owner }) => {
     try {
       if ((await index.bank(path)).length) kinds.get(owner)?.add(kind(path));
-    } catch {
+    } catch (error) {
       index.banks.check();
+      if (error instanceof Error && 'error_code' in error) throw error;
       kinds.delete(owner);
     }
-  }
+  });
   return Object.fromEntries([...kinds].map(([n, values]) => [n, [...values].sort()]));
 }
 
@@ -169,16 +187,30 @@ function sharing(
 
 async function side(index: AudioIndex, target: Target, compare: boolean) {
   const { banks } = index;
-  const { skins } = await banks.catalog.details(target);
+  const { skins } = await banks.catalog.details(target, banks.check.signal);
+  await banks.prefetch(
+    target,
+    skins.map(({ skin }) => skin),
+  );
   const declared = new Map<number, Declaration>();
   const positions = new Map<number, Set<Audio>>();
-  for (const { skin } of skins) {
+  const rows = await readInOrder(banks.files.remote, skins, async ({ skin }) => {
     try {
-      const value = declaration(await banks.units(target, skin));
-      declared.set(skin, value);
-      if (compare) positions.set(skin, await index.positions(value.paths));
-    } catch {
+      return declaration(await banks.units(target, skin));
+    } catch (error) {
       // 缺失的声明或原件不参与折叠，其他皮肤仍然可以选择。
+      banks.check();
+      if (error instanceof Error && 'error_code' in error) throw error;
+    }
+  });
+  for (const [i, value] of rows.entries()) {
+    if (!value) continue;
+    const { skin } = skins[i];
+    declared.set(skin, value);
+    if (!compare) continue;
+    try {
+      positions.set(skin, await index.positions(value.paths));
+    } catch {
       banks.check();
     }
   }
@@ -192,16 +224,16 @@ async function side(index: AudioIndex, target: Target, compare: boolean) {
   return { data, declared, positions };
 }
 
-export async function skinSharing(banks: Banks, target: Target) {
-  if (target.prime) return (await family(banks, target)).classic.sharing;
-  return (await side(new AudioIndex(banks), target, false)).data.sharing;
+export async function skinSharing(banks: Banks, target: Target): Promise<FamilySide> {
+  if (target.prime) return (await family(banks, target)).classic;
+  return (await side(new AudioIndex(banks), target, false)).data;
 }
 
 export async function family(banks: Banks, target: Target): Promise<SkinFamily> {
   if (!target.prime) throw new Error('无法核实经典英雄。');
   const index = new AudioIndex(banks);
   const links: SkinLink[] = [];
-  const pairs = await banks.catalog.linkedSkins(target);
+  const pairs = await banks.catalog.linkedSkins(target, banks.check.signal);
   const ordinary = await side(index, target.prime, true);
   const classic = await side(index, target, true);
   const all = new Set([...ordinary.positions.values()].flatMap((group) => [...group]));
@@ -249,7 +281,7 @@ export async function family(banks: Banks, target: Target): Promise<SkinFamily> 
 
 async function classicDifference(index: AudioIndex, prime: Target, selected: number[], current: Set<Audio>) {
   const { banks } = index;
-  const skins = (await banks.catalog.details(prime)).skins.map((s) => s.skin);
+  const skins = (await banks.catalog.details(prime, banks.check.signal)).skins.map((s) => s.skin);
   const reference = new Set<Audio>();
   for (const n of new Set([0, ...selected, ...skins])) {
     if (!skins.includes(n)) continue;
@@ -278,7 +310,7 @@ export async function markOrdinary(
 // 同一位置可由多款共同声明。只要在其中一款相对自身祖先独有，就要保留。
 async function ordinaryDifference(index: AudioIndex, target: Target, selected: Map<number, Set<Audio>>) {
   const { banks } = index;
-  const { skins } = await banks.catalog.details(target);
+  const { skins } = await banks.catalog.details(target, banks.check.signal);
   const parents = new Map<number, Set<Audio>>();
   const keep = new Set<Audio>(selected.get(0));
   for (const [number, items] of selected) {
@@ -306,12 +338,12 @@ async function ordinaryDifference(index: AudioIndex, target: Target, selected: M
   return keep;
 }
 
-async function exclusiveLobby(client: Catalog, target: Target, tracks: RawTrack[], check: () => void) {
+async function exclusiveLobby(client: Catalog, target: Target, tracks: RawTrack[], check: Check) {
   const keep = new Set(tracks);
   if (!target.prime) return keep;
-  const current = await client.lobby(target, []);
+  const current = await client.lobby(target, [], check.signal);
   check();
-  const ordinary = await client.lobby(target.prime, []);
+  const ordinary = await client.lobby(target.prime, [], check.signal);
   for (const track of tracks) {
     const a = current.find(({ track: t }) => t.source === track.source && t.id === track.id);
     const b = ordinary.find(({ track: t }) => t.lobby === track.lobby);
@@ -325,9 +357,9 @@ async function exclusiveLobby(client: Catalog, target: Target, tracks: RawTrack[
     if (track.bytes > maxBytes) continue;
     await a.verify();
     check();
-    const bytes = await a.read();
+    const bytes = await a.read(check.signal);
     check();
-    const reference = await b.read();
+    const reference = await b.read(check.signal);
     if (
       bytes.length === track.bytes &&
       reference.length === track.bytes &&
@@ -339,7 +371,7 @@ async function exclusiveLobby(client: Catalog, target: Target, tracks: RawTrack[
   return keep;
 }
 
-export async function exclusive(client: Catalog, scope: TrackScope, tracks: RawTrack[], check: () => void) {
+export async function exclusive(client: Catalog, scope: TrackScope, tracks: RawTrack[], check: Check) {
   check();
   const target = client.target(scope);
   const ids = skinIds(scope.skin_ids);

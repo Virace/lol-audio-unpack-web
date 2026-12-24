@@ -1,23 +1,29 @@
 import type {
+  DeliveryFailure,
   DeliveryPreview,
   DirectPreview,
   Filename,
+  Language,
   Position,
   Resources,
   SampleFormat,
 } from '../../contract/v1';
 import type { Catalog } from '../game/catalog';
+import type { Check } from '../game/archives';
 import type { Listing } from '../game/listing';
 import type { Selection } from '../game/selection';
+import { beginReads } from '../reads';
+import type { Feedback } from './feedback';
+import { problem, summary, type Step } from './report';
 import { exclusive } from '../game/sharing';
 import { filenames } from './names';
-import { archive, pathOf } from './archive';
+import { archive, pathOf, reportName } from './archive';
 
 export const samples: SampleFormat[] = ['pcm16', 'pcm24', 'pcm32', 'float', 'auto'];
 export type Options = DirectPreview & { prefix_lobby?: boolean };
 export class InvalidDownload extends Error {}
 
-export function invalid(input: DirectPreview) {
+export function invalid(input: Options) {
   if (
     input.target !== 'download' ||
     !['wem', 'wav', 'both'].includes(input.format) ||
@@ -32,7 +38,7 @@ export function invalid(input: DirectPreview) {
   if (
     !Array.isArray(input.items) ||
     !input.items.length ||
-    [input.zip, input.organized, input.group_event, input.group_type, input.unique_only].some(
+    [input.zip, input.organized, input.group_event, input.group_type, input.unique_only, input.allowPartial].some(
       (v) => v !== undefined && typeof v !== 'boolean',
     )
   )
@@ -48,17 +54,8 @@ export function invalid(input: DirectPreview) {
   }
 }
 
-function groups(client: Catalog, session: Selection, items: Position[]) {
-  const result = new Map<string, Map<string, Position>>();
-  for (const item of items) {
-    session.validate(client, item);
-    const group = result.get(item.stamp) ?? new Map<string, Position>();
-    const key = JSON.stringify([item.id, item.source]);
-    if (!group.has(key)) group.set(key, item);
-    result.set(item.stamp, group);
-  }
-  return [...result.values()].map((g) => [...g.values()]);
-}
+type Choice = { item: Position; index: number };
+type Clip = ReturnType<Listing['locate']>;
 
 function reserve(file: Filename, used: Set<string>): Filename {
   const result = { ...file };
@@ -75,97 +72,260 @@ function reserve(file: Filename, used: Set<string>): Filename {
 type Job = {
   client: Catalog;
   bundle: Resources;
+  language: Language;
   session: Selection;
   active: (item: Position) => Listing | undefined;
-  check: () => void;
+  check: Check;
 };
-type Preview = DeliveryPreview & { content?: Blob };
+type Preview = DeliveryPreview & { content?: Blob; report?: string };
 
-/** 路径、筛选和冲突避让共用一个过程。只有提交时才读取交付原件并生成成品。 */
-export async function prepare(job: Job, input: Options, submit = false): Promise<Preview> {
-  const { client, bundle, session, active, check } = job;
-  const { items } = input;
-  const used = new Set<string>();
-  const files: Filename[] = [];
-  const contents: Blob[] = [];
-  const verify = new Map<string, () => Promise<void>>();
-  let skipped = 0;
-  const prefix_lobby =
-    input.prefix_lobby ?? new Set(items.map((item) => item.scope.champion).filter(Boolean)).size > 1;
-  const options = { ...input, prefix_lobby };
+function groups({ client, session }: Job, input: Options) {
+  const batches = new Map<string, Choice[]>(),
+    seen = new Set<string>();
+  for (const [index, item] of input.items.entries()) {
+    // 跨来源、过期或未签发的范围不能作为局部错误绕过。先核实整份选择，再访问任何原件。
+    session.validate(client, item);
+    const key = JSON.stringify([input.allowPartial ? null : item.stamp, item.id, item.source]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const batch = batches.get(item.stamp) ?? [];
+    batch.push({ item, index });
+    batches.set(item.stamp, batch);
+  }
+  if (input.allowPartial && seen.size > 500) throw new InvalidDownload('一次最多选择 500 个位置。');
+  return { batches, total: seen.size };
+}
 
-  for (const batch of groups(client, session, items)) {
-    const first = batch[0];
-    await session.use(
-      client,
-      first,
-      check,
-      async (listing) => {
-        const entries = batch.map((item) => ({
-          item,
-          clip: listing.locate({ ...item, stamp: listing.directory.stamp }),
-        }));
-        const keep = input.unique_only
-          ? await exclusive(
-              client,
-              first.scope,
-              entries.map((e) => e.clip.track),
-              check,
-            )
-          : undefined;
-        for (const { item, clip } of entries) {
-          check();
-          const { track } = clip;
-          if (keep && !keep.has(track)) {
-            skipped++;
-            continue;
-          }
-          if (input.format !== 'wem' && track.fragment) throw new InvalidDownload('预加载片段只能下载原件。');
-          if (!verify.has(track.source)) {
-            await clip.verifySource();
-            verify.set(track.source, clip.verifySource);
-          }
-          const names = await filenames(
-            client,
-            bundle,
-            options,
-            item,
-            track,
-            listing.events(item),
-            listing.directory.events,
-          );
-          check();
-          if (!names.length) throw new Error('没有可用的导出路径。');
-          for (const file of names) files.push(reserve(file, used));
-          if (!submit) continue;
-          const data = await clip.read();
-          check();
-          const original = input.format !== 'wav' ? new Blob([data]) : undefined;
-          const wav =
-            input.format !== 'wem'
-              ? await (await import('../audio/decode')).wav(data, clip.filename, input.sample_format)
-              : undefined;
-          check();
-          for (const file of names) contents.push(file.suffix === '.wav' ? wav! : original!);
-        }
-      },
-      submit ? undefined : active(first),
+/** 预览与提交共用路径规划。一次调用只持有当前目录，成功成品才进入封包队列。 */
+class Preparation {
+  private used = new Set<string>();
+  private files: Filename[] = [];
+  private contents: Blob[] = [];
+  private verify = new Map<string, () => Promise<void>>();
+  private failures: DeliveryFailure[] = [];
+  private skipped = 0;
+
+  constructor(
+    private job: Job,
+    private input: Options,
+    private feedback: Feedback,
+    private submit: boolean,
+  ) {}
+
+  private fail(choice: Choice, step: Step, error: unknown, files?: Filename[]) {
+    const { client, language, check } = this.job;
+    check();
+    if (
+      !this.input.allowPartial ||
+      (error instanceof Error &&
+        (error.name === 'AbortError' || ('error_code' in error && error.error_code === 'expired')))
+    )
+      throw error;
+    this.failures.push(
+      ...problem(client.source, language, choice.item, choice.index, step, error, this.input.format, files),
     );
   }
-  check();
-  const plan: Preview = { files, skipped };
-  if (!files.length) return plan;
-  if (input.zip || files.length > 1 || files[0].folder) plan.archive = 'LAU-' + client.source.locale + '.zip';
-  if (submit) {
-    plan.content = plan.archive ? await archive(files, contents, check) : contents[0];
-    // 跨对象处理时，第一项可能在最后一项转换期间已被替换或撤权。
-    for (const verifySource of verify.values()) {
+
+  private async output(choice: Choice, clip: Clip, listing: Listing) {
+    const { client, bundle, check } = this.job;
+    const { track } = clip;
+    const { item } = choice;
+    const input = this.input;
+    let paths: Filename[];
+    try {
+      const names = await filenames(
+        client,
+        bundle,
+        input,
+        item,
+        track,
+        listing.events(item),
+        listing.directory.events,
+      );
+      check();
+      if (!names.length) throw new Error('没有可用的导出路径。');
+      paths = names.map((name) => reserve(name, this.used));
+    } catch (error) {
+      return this.fail(choice, 'naming', error);
+    }
+    if (track.fragment && input.format !== 'wem') {
+      this.fail(
+        choice,
+        'fragment',
+        new InvalidDownload('预加载片段只能下载原件。'),
+        paths.filter((f) => f.suffix === '.wav'),
+      );
+      paths = paths.filter((f) => f.suffix !== '.wav');
+      if (!paths.length) return;
+    }
+    if (!this.verify.has(track.source)) {
+      try {
+        await clip.verifySource();
+        check();
+        this.verify.set(track.source, clip.verifySource);
+      } catch (error) {
+        return this.fail(choice, 'verifying', error, paths);
+      }
+    }
+    if (!this.submit) {
+      this.files.push(...paths);
+      return;
+    }
+    let data: Uint8Array<ArrayBuffer>;
+    try {
+      data = await clip.read(check.signal);
+      check();
+    } catch (error) {
+      return this.fail(choice, 'reading', error, paths);
+    }
+    let original: Blob | undefined;
+    if (input.format !== 'wav') {
+      try {
+        original = new Blob([data]);
+      } catch (error) {
+        this.fail(
+          choice,
+          'original',
+          error,
+          paths.filter((f) => f.suffix !== '.wav'),
+        );
+      }
+    }
+    let wav: Blob | undefined;
+    if (input.format !== 'wem' && !track.fragment) {
+      try {
+        wav = await (await import('../audio/decode')).wav(data, clip.filename, input.sample_format);
+      } catch (error) {
+        this.fail(
+          choice,
+          'converting',
+          error,
+          paths.filter((f) => f.suffix === '.wav'),
+        );
+      }
+    }
+    check();
+    for (const path of paths) {
+      const content = path.suffix === '.wav' ? wav : original;
+      if (content) {
+        this.files.push(path);
+        this.contents.push(content);
+      }
+    }
+  }
+
+  private async process(batch: Choice[], listing: Listing) {
+    const { client, check } = this.job;
+    const entries = batch.map((choice) => {
+      check();
+      try {
+        const clip = listing.locate({ ...choice.item, stamp: listing.directory.stamp });
+        return { choice, clip };
+      } catch (error) {
+        this.fail(choice, error instanceof Error && 'readCode' in error ? 'preparing' : 'locating', error);
+        return { choice };
+      }
+    });
+    const tracks = entries.flatMap((e) => (e.clip ? [e.clip.track] : []));
+    let keep;
+    if (this.input.unique_only && tracks.length) {
+      try {
+        keep = await exclusive(client, batch[0].item.scope, tracks, check);
+      } catch (error) {
+        for (const entry of entries) {
+          if (entry.clip) this.fail(entry.choice, 'filtering', error);
+          await this.feedback.advance('failed');
+        }
+        return;
+      }
+    }
+    for (const { choice, clip } of entries) {
+      check();
+      if (!clip) {
+        await this.feedback.advance('failed');
+      } else if (keep && !keep.has(clip.track)) {
+        this.skipped++;
+        await this.feedback.advance('skipped');
+      } else {
+        const before = this.failures.length;
+        await this.output(choice, clip, listing);
+        await this.feedback.advance(before === this.failures.length ? 'ok' : 'failed');
+      }
+    }
+  }
+
+  async run(): Promise<Preview> {
+    const { client, session, active, check } = this.job;
+    const { batches, total } = groups(this.job, this.input);
+    this.feedback.start(!this.submit ? 'planning' : this.input.format === 'wem' ? 'reading' : 'converting', total);
+    for (const batch of batches.values()) {
+      const first = batch[0].item;
+      let opened = false;
+      try {
+        await session.use(
+          client,
+          first,
+          check,
+          (listing) => {
+            opened = true;
+            return this.process(batch, listing);
+          },
+          this.submit ? undefined : active(first),
+          this.input.allowPartial,
+        );
+      } catch (error) {
+        // 仅在目录尚未交给逐项处理时把错误归入该组，已处理的输出不能重记或重写。
+        if (opened) throw error;
+        for (const choice of batch) {
+          this.fail(choice, 'preparing', error);
+          await this.feedback.advance('failed');
+        }
+      }
+    }
+    this.feedback.flush();
+    check();
+    const { files, contents, failures, skipped } = this;
+    const plan: Preview = { files, skipped };
+    if (this.input.allowPartial && failures.length) plan.failures = failures;
+    if (!files.length) return plan;
+    if (failures.length || this.input.zip || files.length > 1 || files[0].folder)
+      plan.archive = 'LAU-' + client.source.locale + '.zip';
+    if (!this.submit) return plan;
+    let report;
+    if (failures.length) {
+      plan.report = reportName(files);
+      report = {
+        name: plan.report,
+        content: new Blob([JSON.stringify(summary(files.length, failures, skipped), null, 2)], {
+          type: 'application/json',
+        }),
+      };
+    }
+    if (plan.archive) plan.content = await archive(files, contents, check, this.feedback, report);
+    else {
+      this.feedback.start('finalizing', files.length);
+      plan.content = contents[0];
+    }
+    // 整体收尾时若原件被替换或撤权，已生成的归档不再可信。
+    for (const verifySource of this.verify.values()) {
       check();
       await verifySource();
     }
     check();
+    this.feedback.finalized();
+    return plan;
   }
-  return plan;
+}
+
+export async function prepare(job: Job, input: Options, feedback: Feedback, submit = false) {
+  const prefix_lobby =
+    input.prefix_lobby ?? new Set(input.items.map((item) => item.scope.champion).filter(Boolean)).size > 1;
+  const finish = beginReads(job.check.signal, feedback.retry);
+  try {
+    return await new Preparation(job, { ...input, prefix_lobby }, feedback, submit).run();
+  } finally {
+    finish();
+  }
 }
 
 export function download(plan: Preview) {

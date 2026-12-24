@@ -32,13 +32,14 @@ function fallback(rows: RawEvent[], alias: string) {
   }
 }
 
-async function confirm(catalog: Catalog, candidates: Candidate[]): Promise<Subject[]> {
+async function confirm(catalog: Catalog, candidates: Candidate[], signal?: AbortSignal): Promise<Subject[]> {
   const subjects = await Promise.all(
     candidates.map((candidate) => {
       if (!('alias' in candidate)) return { kind: candidate.kind, name: candidate.key };
       return catalog.subject(
         candidate.alias,
         candidate.kind === 'specific_skin' ? Number(candidate.skin) : undefined,
+        signal,
       );
     }),
   );
@@ -46,7 +47,13 @@ async function confirm(catalog: Catalog, candidates: Candidate[]): Promise<Subje
 }
 
 /** 只标注已去重的声明，按行回填。同名事件可有不同分类、播放位置和诊断。 */
-export async function annotate(rows: RawEvent[], target: Target, catalog: Catalog, warnings: string[]) {
+export async function annotate(
+  rows: RawEvent[],
+  target: Target,
+  catalog: Catalog,
+  warnings: string[],
+  signal?: AbortSignal,
+) {
   if (!rows.length) return;
   const alias = target.prime?.alias ?? target.alias;
   const scope: Scope = target.map ? { kind: 'map' } : { kind: 'champion', alias };
@@ -89,7 +96,7 @@ export async function annotate(rows: RawEvent[], target: Target, catalog: Catalo
   const resolved = core.resolveTargets(tokens, catalog.aliases());
   await Promise.all(
     tokens.map(async (token, i) => {
-      const subjects = await confirm(catalog, resolved[i]);
+      const subjects = await confirm(catalog, resolved[i], signal);
       if (!subjects.length) return;
       for (const row of pending.get(token)!) {
         if (row.tag === 'other') {

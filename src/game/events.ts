@@ -1,8 +1,8 @@
 import type { BankUnit, EventGraph, MediaArchive } from 'league-tools-web';
-import type { RawEvent } from '../../contract/v1';
+import type { RawEvent, RawTrack } from '../../contract/v1';
 
 export const eventBank = /^(.+)_events([a-z0-9]*)\.bnk$/i;
-export type Locations = Map<number, { path: string; source: string; archive: MediaArchive }[]>;
+export type Locations = Map<number, { path: string; track: RawTrack; archive: MediaArchive }[]>;
 
 // LAU 的独立声明只有在全部 Sound 引用与唯一媒体库一一对应时才能配对。
 function splitBanks(
@@ -44,6 +44,7 @@ export function relations(
   loaded: Set<string>,
   archives: Map<string, MediaArchive[]>,
   locations: Locations,
+  supplement: boolean,
 ) {
   const pairs = splitBanks(units, graph, archives, loaded);
   const linked = new Map<string, Set<string>>();
@@ -112,9 +113,15 @@ export function relations(
         }
       }
       for (const [id, paths] of allowed) {
-        const found = locations.get(id)?.filter((l) => paths.has(l.path));
-        if (!found?.length) (row.missing_media ??= []).push(id);
-        else for (const hit of found) row.targets.push([id, hit.source]);
+        const visible = locations.get(id) ?? [];
+        const found = visible.filter((l) => paths.has(l.path));
+        // 英雄 VO 的播放分支也会引用主包 SFX。只补本组声明中唯一且完整的位置。
+        if (supplement && paths.size && !play.ambiguousBanks.length && !found.length && visible.length === 1) {
+          const { track } = visible[0];
+          if (track.bytes && !track.issue && !track.fragment) found.push(visible[0]);
+        }
+        if (!found.length) (row.missing_media ??= []).push(id);
+        else for (const hit of found) row.targets.push([id, hit.track.source]);
       }
     }
   }
