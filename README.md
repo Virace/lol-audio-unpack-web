@@ -17,7 +17,7 @@
 | [league-tools](../../Python/league-tools/web/README.md) | [league-tools-web](https://www.npmjs.com/package/league-tools-web) 3.0.0 | 共享一个 Wasm 实例，读取 WAD、BIN、BNK、WPK，求解 Wwise 播放关系并核对预加载片段。宿主提供区间读取和 gzip、Zstd 解压 |
 | [lol-event-semantics](../../Python/lol-event-semantics/core/README.md) | [lol-audio-event-semantics-web](https://www.npmjs.com/package/lol-audio-event-semantics-web) 0.1.0 | 首次请求事件时加载随包 WASM。基础内核 0.1.0、协议 1，离线分类并解析关联对象候选 |
 | [pyvgmstream](../../Python/pyvgmstream/web/README.md) | [vgmstream-lite](https://www.npmjs.com/package/vgmstream-lite) 0.1.1 | 按需加载。试听在 Worker 分块解码，WAV 从所选原件重新生成 |
-| [RiotManifest，本地目录 PyManifest](../../Python/PyManifest/docs/web.md) | [riotmanifest](https://www.npmjs.com/package/riotmanifest) 3.0.0 | 检测时在 Worker 解析 RMAN，按 WAD 需要的区间合并读取、解压和校验 Riot 分片 |
+| [RiotManifest，本地目录 PyManifest](../../Python/PyManifest/docs/web.md) | [riotmanifest](https://www.npmjs.com/package/riotmanifest) 3.1.0 | 检测时在 Worker 解析 RMAN，按 WAD 需要的区间合并读取、重试、解压和校验 Riot 分片 |
 
 ## 构建
 
@@ -91,7 +91,6 @@ await workbench.ready;
 - 同一清单来源和配音下，独立音频筛选最多缓存四位英雄的判定。换源、换配音或关闭时清空。远端装备列表先查图标目录，工作台实际请求时再读取和验证 PNG。多次请求同一项时，最后一位等待者取消才会中止共享读取。
 - [网络读取](src/cdn/transport.ts)默认使用 `https://lol.secure.dyn.riotcdn.net/channels/public/`。自定义 Bundle 目录仅接受该地址下的 `bundles/` 或 `https://lol.dyn.riotcdn.net/channels/public/bundles/`，不带凭据、查询和片段，不跟随重定向。分片须返回 206，检查可见的范围头、长度和内容，拒绝整包 200。每份索引的分片缓存上限为 16 MiB，关闭挂载释放 Worker。
 - [清单 GET](src/cdn/retry.ts) 由 Web 执行有限重试，物理 Bundle 区间只由 [RiotManifest](src/cdn/reader-worker.ts) 执行。每次读取含首次最多尝试 3 次，单次 25 秒，含退避总计 60 秒。网络中断、超时、短读、429 和 500/502/503/504 可重试，退避带抖动，并考虑可见的 `Retry-After`。404/410、错误范围、来源或内容校验失败直接停止。清单按可见长度或传输错误识别短读，已完整收到但无法解析的 RMAN 直接报错。共享读取只用一份预算，最后一个等待者退出时取消。已耗尽的分片只影响本次交付中依赖它的目标。
-- **依赖边界**　公开锁文件中的 `riotmanifest@3.0.0` 仅执行一次分片读取。ZIP-01 本地候选与其版本号相同，新增 `retry` 策略。核对[实际装配来源](RELEASING.md#本地配对验收)时须使用归档摘要，不能仅按版本号认定已支持分片重试。
 
 ### 本机目录
 
