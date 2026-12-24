@@ -1,8 +1,8 @@
 import type { Language, ManifestInput, ManifestPart } from '../../contract/v1';
+import { fetchManifest, Interrupted, temporary } from './retry';
 
 const base = 'https://lol.secure.dyn.riotcdn.net/channels/public/';
 const limit = 64 * 1024 ** 2;
-export const requestTimeout = 60_000;
 const errors = {
   invalid: [
     '请核对清单、配音和 Riot Bundle 目录。',
@@ -73,17 +73,21 @@ export function validate(input: ManifestInput) {
 
 // 初始地址由本地白名单组装。浏览器无法在跟随跨域重定向前查看目标，直接拒绝。
 export const fetchRiot: typeof fetch = (url, init) =>
-  fetch(url, { ...init, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' });
+  fetch(url, { ...init, credentials: 'omit', redirect: 'manual', referrerPolicy: 'no-referrer' });
 
-export async function downloadManifest(id: string, signal: AbortSignal) {
-  const response = await fetchRiot(base + 'releases/' + id + '.manifest', {
-    signal: AbortSignal.any([signal, AbortSignal.timeout(requestTimeout)]),
-  });
+export function downloadManifest(id: string, signal: AbortSignal) {
+  return fetchManifest((attempt) => requestManifest(id, attempt), signal);
+}
+
+async function requestManifest(id: string, signal: AbortSignal) {
+  const response = await fetchRiot(base + 'releases/' + id + '.manifest', { signal });
   const size = Number(response.headers.get('Content-Length'));
-  if (response.status !== 200 || !response.body || size > limit) {
+  if (response.status !== 200 || size > limit) {
     void response.body?.cancel().catch(() => {});
+    if (temporary(response.status)) throw new Interrupted('http_status', response.headers.get('Retry-After'));
     throw failure(response.status === 404 || response.status === 410 || size > limit ? 'invalid' : 'unavailable');
   }
+  if (!response.body) throw new Interrupted('short_read');
   // 即使 Content-Length 被隐藏或正文经传输解压，也限制实际收到的清单。
   // 长度吻合时直接填充可转移缓冲，避免 GAME 清单在主线程上保留两份完整副本。
   let buffer = Number.isSafeInteger(size) && size > 0 ? new Uint8Array(size) : undefined;
@@ -99,7 +103,7 @@ export async function downloadManifest(id: string, signal: AbortSignal) {
     else chunks.push(part);
     length += part.byteLength;
   }
-  if (!length) throw failure('invalid');
+  if (!length || (length < size && !response.headers.has('Content-Encoding'))) throw new Interrupted('short_read');
   if (buffer) return buffer.length === length ? buffer : buffer.slice(0, length);
   const raw = new Uint8Array(length);
   let offset = 0;

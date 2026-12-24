@@ -9,7 +9,7 @@ import {
 } from 'league-tools-web';
 import wasmUrl from 'league-tools-web/all.wasm?url';
 import { ZSTDDecoder } from 'zstddec';
-import { Readers } from '../reads';
+import { batchOf, Readers, readSignal } from '../reads';
 import type { GameFiles, GameSource } from './files';
 
 // 同步检查与底层区间读取共用同一信号，既能丢弃迟到结果，也能停掉仍在传输的分片。
@@ -94,7 +94,7 @@ export class Archives {
   }
 
   private untilClosed(signal?: AbortSignal) {
-    return signal ? AbortSignal.any([this.lifetime.signal, signal]) : this.lifetime.signal;
+    return signal ? readSignal(this.lifetime.signal, signal) : this.lifetime.signal;
   }
 
   static async open(files: GameFiles, paths: string[], tools: Tools, signal?: AbortSignal) {
@@ -111,7 +111,7 @@ export class Archives {
             readAt(offset, length) {
               if (length > limit) throw new Error('单次读取超过 256 MiB。');
               const readers = archives.readers.get(item.path);
-              const signal = readers ? AbortSignal.any([archives.signal, readers.signal]) : archives.signal;
+              const signal = readers ? readSignal(archives.signal, readers.signal) : archives.signal;
               return input.readAt(offset, length, signal);
             },
           },
@@ -139,8 +139,8 @@ export class Archives {
     signal?.throwIfAborted();
     if (!this.remote) return wad.readEntry(entry);
     let readers = this.readers.get(name);
-    if (!readers || readers.signal.aborted) {
-      readers = new Readers();
+    if (!readers || readers.signal.aborted || (!readers.busy && batchOf(readers.signal) !== batchOf(signal))) {
+      readers = new Readers(signal);
       this.readers.set(name, readers);
     }
     return readers.wait(signal, wad.readEntry(entry));

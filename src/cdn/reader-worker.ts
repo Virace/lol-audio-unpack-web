@@ -1,6 +1,7 @@
 import { Manifest, ManifestError, fetchBundles, type RangeFile, type Span } from 'riotmanifest';
 import type { ManifestEntry } from '../../contract/v1';
-import { fetchRiot, requestTimeout, type Failure, type Role } from './transport';
+import { fetchRiot, type Failure, type Role } from './transport';
+import { retry, timeoutMs, type Notify } from './retry';
 
 export type Open = { role: Role; raw: Uint8Array<ArrayBuffer>; expected?: string; bundles: string };
 export type Read = { path: string; offset: bigint; length: number };
@@ -9,8 +10,14 @@ export type Index = ManifestEntry & {
   builds: Record<string, string>;
   archives: { name: string; size: bigint }[];
 };
-export type Command = { id: number } & ({ open: Open } | { read: Read | Prefetch } | { cancel: true });
-export type Reply = { id: number } & ({ value: Index | Uint8Array<ArrayBuffer> | undefined } | { error: Failure });
+export type Command = { id: number } & (
+  { open: Open } | { read: Read | Prefetch; batch?: number } | { cancel: true } | { finish: number }
+);
+export type Reply = { id: number } & (
+  | { value: Index | Uint8Array<ArrayBuffer> | undefined }
+  | { retry: Parameters<Notify>[0] }
+  | { error: Failure; detail?: { readCode: string; attempts?: number } }
+);
 
 const wad =
   /^(DATA\/FINAL\/(?:Champions\/[a-zA-Z0-9]+|Maps\/Shipping\/(?:Common|Map[1-9]\d*)))(?:\.([a-z]{2}_[A-Z]{2}))?\.wad\.client$/;
@@ -40,7 +47,9 @@ const metadata = 'content-metadata.json';
 const executable = 'League of Legends.exe';
 const client = 'LeagueClient.exe';
 let manifest: Manifest;
+const bundlePolicy = { timeoutMs, retry };
 const pending = new Map<number, AbortController>();
+const batches = new Map<number, Map<bigint, ManifestError>>();
 const cacheBytes = 16 * 1024 ** 2;
 
 // 从 PE 尾部按窗口查找版本。LCU 保留四段原文，只有 GAME 回退时合并构建号。
@@ -91,8 +100,23 @@ async function inspect({ raw, expected, bundles, role }: Open): Promise<Index> {
     cacheBytes,
     // GAME 的皮肤声明多为分散的小分片。限制在途请求，解压后的缓存预算仍按索引独立计算。
     concurrency: role === 'GAME' ? 12 : 6,
-    // 客户端版本分片可能在收到 206 后仍需十几秒才读完。保留调用方的即时取消。
-    timeoutMs: requestTimeout,
+    // 只有绑定执行物理区间重试。不要再设置顶层 attempts 或包裹逻辑文件读取。
+    ...bundlePolicy,
+    diagnosticLevel: 'warning',
+    onDiagnostic(event) {
+      if (event.event !== 'retry' || !event.attempt) return;
+      const id = Number(event.operationId);
+      if (!pending.has(id)) return;
+      send({
+        id,
+        retry: {
+          resource: 'bundle',
+          attempt: event.attempt + 1,
+          maxAttempts: retry.attempts,
+          error_code: event.code ?? 'unavailable',
+        },
+      });
+    },
   });
   if (role === 'LCU') {
     if (!manifest.find(client) || manifest.find(metadata) || manifest.find(executable)) throw new Error();
@@ -122,22 +146,67 @@ async function inspect({ raw, expected, bundles, role }: Open): Promise<Index> {
   return { manifest_id, archives, ...(await inspectVersion(role)) };
 }
 
-async function read(request: Read | Prefetch, signal: AbortSignal) {
+async function read(request: Read | Prefetch, signal: AbortSignal, id: number, batch?: number) {
   const file = manifest.openFile(request.path);
+  const options = { signal, operationId: String(id) };
+  const ranges =
+    'ranges' in request ? request.ranges : [{ offset: request.offset, length: BigInt(request.length) }];
+  let plan: ReturnType<RangeFile['plan']> | undefined;
+  const transfers = () => (plan ??= file.plan(ranges)).transfers;
+  let failures: Map<bigint, ManifestError> | undefined;
+  if (batch !== undefined) {
+    failures = batches.get(batch);
+    if (!failures) batches.set(batch, (failures = new Map()));
+  }
+  let blocked = false;
   try {
+    // 同一输出批次的后续位置可能依赖已耗尽的分片。只隔离实际失败的物理区间，
+    // 不把它存入清单缓存，也不阻止新提交重新读取。
+    if (failures?.size) {
+      for (const { chunks } of transfers())
+        for (const chunk of chunks) {
+          const failure = failures.get(chunk.id);
+          if (failure) {
+            blocked = true;
+            throw failure;
+          }
+        }
+    }
     if ('ranges' in request) {
       // 只为本次明确要读的小条目合并连续区间，避免一批声明挤掉大部分试听缓存。
       const { ranges } = request;
       const budget = BigInt(cacheBytes / 4);
       if (ranges.reduce((sum, r) => sum + r.length, 0n) > budget) return;
       let expanded = 0n;
-      for (const { chunks } of file.plan(ranges).transfers) {
+      for (const { chunks } of transfers()) {
         for (const chunk of chunks) expanded += chunk.size;
       }
-      if (expanded <= budget) await file.prefetch(ranges, { signal });
+      if (expanded <= budget) await file.prefetch(ranges, options);
       return;
     }
-    return await file.readAt(request.offset, BigInt(request.length), { signal });
+    return await file.readAt(request.offset, BigInt(request.length), options);
+  } catch (error) {
+    if (
+      failures &&
+      !blocked &&
+      !signal.aborted &&
+      error instanceof ManifestError &&
+      error.bundleOffset !== undefined &&
+      error.bundleLength !== undefined
+    ) {
+      const end = error.bundleOffset + error.bundleLength;
+      for (const { chunks } of transfers())
+        for (const chunk of chunks) {
+          if (
+            chunk.bundleId === error.bundleId &&
+            chunk.offset >= error.bundleOffset &&
+            chunk.offset < end &&
+            (error.chunkId === undefined || error.chunkId === chunk.id)
+          )
+            failures.set(chunk.id, error);
+        }
+    }
+    throw error;
   } finally {
     file.close();
   }
@@ -147,13 +216,17 @@ async function read(request: Read | Prefetch, signal: AbortSignal) {
 const send = (message: Reply, transfer: Transferable[] = []) => self.postMessage(message, { transfer });
 self.onmessage = async ({ data }: MessageEvent<Command>) => {
   const { id } = data;
+  if ('finish' in data) {
+    batches.delete(data.finish);
+    return;
+  }
   if ('cancel' in data) return pending.get(id)?.abort();
   const controller = new AbortController();
   pending.set(id, controller);
   try {
     if ('open' in data) send({ id, value: await inspect(data.open) });
     else {
-      const value = await read(data.read, controller.signal);
+      const value = await read(data.read, controller.signal, id, data.batch);
       send({ id, value }, value ? [value.buffer] : []);
     }
   } catch (error) {
@@ -163,7 +236,8 @@ self.onmessage = async ({ data }: MessageEvent<Command>) => {
       'open' in data &&
       (!(error instanceof ManifestError) ||
         (!manifest && error.code !== 'wasm_unavailable' && error.code !== 'abi_mismatch'));
-    send({ id, error: invalid ? 'invalid' : 'unavailable' });
+    const detail = error instanceof ManifestError ? { readCode: error.code, attempts: error.attempt } : undefined;
+    send({ id, error: invalid ? 'invalid' : 'unavailable', detail });
   } finally {
     pending.delete(id);
   }

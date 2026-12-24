@@ -2,6 +2,7 @@ import ReaderWorker from './reader-worker.ts?worker';
 import type { Command, Index, Open, Prefetch, Read, Reply } from './reader-worker';
 import { failure, type Role } from './transport';
 import { GameFiles, plugin } from '../game/files';
+import { batchOf } from '../reads';
 
 type Pending = (reply?: Reply) => void;
 
@@ -28,6 +29,10 @@ export class Reader {
     return this.call<void>({ id: ++this.next, read }, signal);
   }
 
+  finishBatch(batch: number) {
+    if (!this.closed) this.worker.postMessage({ id: ++this.next, finish: batch } satisfies Command);
+  }
+
   private call<T extends Index | Uint8Array | void>(
     command: Command,
     signal?: AbortSignal,
@@ -36,6 +41,11 @@ export class Reader {
     return new Promise<T>((resolve, reject) => {
       signal?.throwIfAborted();
       if (this.closed) throw failure('expired', 'zh', this.role);
+      const batch = batchOf(signal);
+      if (batch && 'read' in command) {
+        batch.readers.add(this);
+        command.batch = batch.id;
+      }
       const { id } = command;
       const cancel = () => {
         this.calls.delete(id);
@@ -45,9 +55,14 @@ export class Reader {
       };
       signal?.addEventListener('abort', cancel, { once: true });
       const finish: Pending = (reply) => {
+        if (reply && 'retry' in reply) {
+          if (!batch?.closed) batch?.notify?.(reply.retry);
+          return;
+        }
         signal?.removeEventListener('abort', cancel);
         this.calls.delete(id);
-        if (!reply || 'error' in reply) reject(failure(reply?.error ?? 'unavailable', 'zh', this.role));
+        if (!reply || 'error' in reply)
+          reject(Object.assign(failure(reply?.error ?? 'unavailable', 'zh', this.role), reply?.detail));
         else resolve(reply.value as T);
       };
       this.calls.set(id, finish);
