@@ -134,6 +134,11 @@ async function independent(index: AudioIndex, skins: Skin[], declared: Map<numbe
     }
     checks.push({ path, owner });
   }
+  // 小型 VO 音频库常连续存放，先按绑定给出的区间合并。大容器仍只读取核实位置所需的目录。
+  await index.banks.files.prefetch(
+    checks.map(({ path }) => path),
+    'small',
+  );
   await readInOrder(index.banks.files.remote, checks, async ({ path, owner }) => {
     try {
       if ((await index.bank(path)).length) kinds.get(owner)?.add(kind(path));

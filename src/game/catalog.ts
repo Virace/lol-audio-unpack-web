@@ -21,6 +21,10 @@ export class Catalog {
     private files: GameFiles,
   ) {}
 
+  get remote() {
+    return this.files.remote;
+  }
+
   // 窗口契约中的 Cancellation 是来自工作台窗口的 AbortSignal。
   signal(request: Cancellation, ...others: AbortSignal[]) {
     return AbortSignal.any([this.lifetime.signal, request as AbortSignal, ...others]);

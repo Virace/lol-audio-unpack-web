@@ -1,5 +1,6 @@
 import type { CoverQuery, SkinArt, TrackScope } from '../../contract/v1';
 import { cached, type Shared } from '../reads';
+import type { Archives } from './archives';
 import type { Catalog, Target } from './catalog';
 import { indexDetails, type Data } from './names';
 
@@ -44,6 +45,18 @@ function reference(path?: string) {
   const lower = path.toLowerCase();
   const extension = lower.endsWith('.png') ? 'png' : lower.endsWith('.jpg') ? 'jpg' : undefined;
   if (extension) return { key: prefix + match[1], extension } as const;
+}
+
+// 列装备时只查已打开的 LCU 目录。实际取图时仍由 readImage 核对来源和 PNG 文件头。
+export function hasPng(group: Archives, path: string) {
+  const ref = reference(path);
+  if (ref?.extension !== 'png') return false;
+  try {
+    const { entry } = group.unique(ref.key);
+    return entry.size >= signatures.png.length && entry.size <= limit;
+  } catch {
+    return false;
+  }
 }
 
 export async function readImage(

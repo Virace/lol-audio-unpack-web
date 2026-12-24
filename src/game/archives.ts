@@ -57,8 +57,23 @@ export type Origin = { wad: Wad; name: string; path: string; entry: WadEntry };
 export async function readInOrder<T, U>(remote: boolean, items: T[], load: (item: T) => Promise<U>) {
   const pending = items.entries();
   const results: U[] = [];
+  let deadline = performance.now() + 12;
+  let pause: Promise<void> | undefined;
   const run = async () => {
-    for (const [index, item] of pending) results[index] = await load(item);
+    for (const [index, item] of pending) {
+      // 预取命中时，连续解析大量 BIN 可能占用整个主线程。所有读者共用一次让步。
+      if (remote && items.length > 6 && performance.now() >= deadline) {
+        const resume = () => {
+          deadline = performance.now() + 12;
+          pause = undefined;
+        };
+        pause ??= (globalThis.scheduler?.yield?.() ?? new Promise<void>((resolve) => setTimeout(resolve, 0))).then(
+          resume,
+        );
+        await pause;
+      }
+      results[index] = await load(item);
+    }
   };
   await Promise.all(Array.from({ length: Math.min(remote ? 6 : 1, items.length) }, run));
   return results;
@@ -147,7 +162,7 @@ export class Archives {
     return reading;
   }
 
-  async prefetch(paths: string[]) {
+  async prefetch(paths: string[], mode: 'entries' | 'headers' | 'small' = 'entries') {
     if (!this.remote) return;
     const groups = new Map<GameSource, { offset: bigint; length: bigint }[]>();
     for (const path of paths) {
@@ -161,11 +176,17 @@ export class Archives {
       const { input } = this.parts.get(hit.name)!;
       const { offset, compressedSize, size } = hit.entry;
       if (!compressedSize || size > limit || compressedSize > limit) continue;
+      if (mode === 'small' && compressedSize > 1024) continue;
       const ranges = groups.get(input) ?? [];
-      ranges.push({ offset, length: BigInt(compressedSize) });
+      // 读取容器目录只需预取首字节所在的分片，避免下载整份 WPK。
+      ranges.push({ offset, length: mode === 'headers' ? 1n : BigInt(compressedSize) });
       groups.set(input, ranges);
     }
-    for (const [input, ranges] of groups) if (ranges.length > 1) await input.prefetch?.(ranges, this.signal);
+    await Promise.all(
+      [...groups].map(async ([input, ranges]) => {
+        if (ranges.length > 1) await input.prefetch?.(ranges, this.signal);
+      }),
+    );
   }
 
   find(path: string): Origin[] {

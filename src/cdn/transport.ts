@@ -85,14 +85,22 @@ export async function downloadManifest(id: string, signal: AbortSignal) {
     throw failure(response.status === 404 || response.status === 410 || size > limit ? 'invalid' : 'unavailable');
   }
   // 即使 Content-Length 被隐藏或正文经传输解压，也限制实际收到的清单。
+  // 长度吻合时直接填充可转移缓冲，避免 GAME 清单在主线程上保留两份完整副本。
+  let buffer = Number.isSafeInteger(size) && size > 0 ? new Uint8Array(size) : undefined;
   const chunks: Uint8Array[] = [];
   let length = 0;
   for await (const part of response.body) {
+    if (length + part.byteLength > limit) throw failure('invalid');
+    if (buffer && length + part.byteLength > buffer.length) {
+      chunks.push(buffer.subarray(0, length));
+      buffer = undefined;
+    }
+    if (buffer) buffer.set(part, length);
+    else chunks.push(part);
     length += part.byteLength;
-    if (length > limit) throw failure('invalid');
-    chunks.push(part);
   }
   if (!length) throw failure('invalid');
+  if (buffer) return buffer.length === length ? buffer : buffer.slice(0, length);
   const raw = new Uint8Array(length);
   let offset = 0;
   for (const part of chunks) {

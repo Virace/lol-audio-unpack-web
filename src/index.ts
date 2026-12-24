@@ -8,11 +8,13 @@ import type {
   Probe,
   RawTrack,
   Resources,
+  SkinSharing,
   TrackScope,
   PreviewSession,
 } from '../contract/v1';
 import { version } from '../package.json';
-import { createTools, guard } from './game/archives';
+import { cached, type Shared } from './reads';
+import { createTools, guard, type Check } from './game/archives';
 import { Catalog, type Target } from './game/catalog';
 import { inspect, locateMedia, ownership, skinIds } from './game/banks';
 import { family, skinSharing } from './game/sharing';
@@ -58,6 +60,7 @@ export function createBackend(resources: Resources): Backend {
   const submitted = new Set<string>();
   const session = new Selection();
   const parameters = new WeakMap<RawTrack, AudioInfo>();
+  const sharing = new Map<Target, Shared<SkinSharing>>();
   let choice: { ref: string; files: Files } | undefined;
   let picked: typeof choice;
   let catalog: Catalog | undefined;
@@ -84,6 +87,7 @@ export function createBackend(resources: Resources): Backend {
     generation++;
     clearListings();
     session.clear();
+    sharing.clear();
     submitted.clear();
     catalog?.close();
     catalog = undefined;
@@ -385,7 +389,15 @@ export function createBackend(resources: Resources): Backend {
         const { client, verify } = request(scope, ctx);
         const target = client.target(scope);
         if (target.map || !target.id) return { shared: {}, independent: {} };
-        return structuredClone(await inspect(client, target, verify, (banks) => skinSharing(banks, target)));
+        const read = (check: Check) => inspect(client, target, check, (banks) => skinSharing(banks, target));
+        if (!client.remote) return structuredClone(await read(verify));
+        // 清单在同一来源和配音内不可变。只留最近四个英雄的判定，不持有 WAD 或媒体位置。
+        if (!sharing.has(target) && sharing.size >= 4) sharing.delete(sharing.keys().next().value!);
+        const result = await cached(sharing, target, verify.signal, (shared) =>
+          read(guard(shared, () => client.validate(scope))),
+        );
+        verify();
+        return structuredClone(result);
       },
       async skinFamily(scope, ctx) {
         const { client, verify } = request(scope, ctx);
@@ -466,7 +478,7 @@ export function createBackend(resources: Resources): Backend {
         const listing = current || (await Listing.open(client, target, scope, verify));
         try {
           await listing.loadEvents(client, target);
-          const result = await items(client, listing.directory);
+          const result = await items(client, listing.directory, verify.signal);
           verify();
           if (current && slot !== active.get(slotId(target)))
             throw new DOMException('装备目录已变化。', 'AbortError');
@@ -477,7 +489,7 @@ export function createBackend(resources: Resources): Backend {
       },
       async itemIcon(input, ctx) {
         const { client, verify } = request(input, ctx);
-        const image = await itemIcon(client, input.id);
+        const image = await itemIcon(client, input.id, verify.signal);
         verify();
         return image;
       },

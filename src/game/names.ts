@@ -83,7 +83,7 @@ export function indexDetails(data: Data, hero: Hero) {
 }
 
 // 可选资料不存在时保留原文。远端区间读取失败时不能把临时故障缓存成缺少译名。
-function optional(error: unknown) {
+export function optional(error: unknown) {
   if (error instanceof Error && (error.name === 'AbortError' || 'error_code' in error)) throw error;
   return undefined;
 }

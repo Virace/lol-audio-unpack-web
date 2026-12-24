@@ -64,6 +64,7 @@ export class Banks {
 
   async groups(target: Target, ids: number[], category?: string) {
     const groups = new Map<string, Group>();
+    if (ids.length > 1) await this.files.prefetch(ids.map((skin) => binPath(target, skin)));
     for (const skin of ids) {
       const value = await this.group(target, skin, category);
       const key = ids.length > 1 ? JSON.stringify(value.units) : '';

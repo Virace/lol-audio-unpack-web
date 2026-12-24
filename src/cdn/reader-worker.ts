@@ -89,6 +89,8 @@ async function inspect({ raw, expected, bundles, role }: Open): Promise<Index> {
     // Riot 跨域响应可能隐藏 Content-Range。仍要求 206、可见范围、长度和分片内容全部匹配。
     source: fetchBundles(bundles, { rangeCheck: 'content', fetch: fetchRiot }),
     cacheBytes,
+    // GAME 的皮肤声明多为分散的小分片。限制在途请求，解压后的缓存预算仍按索引独立计算。
+    concurrency: role === 'GAME' ? 12 : 6,
     // 客户端版本分片可能在收到 206 后仍需十几秒才读完。保留调用方的即时取消。
     timeoutMs: requestTimeout,
   });

@@ -1,7 +1,8 @@
 import type { Directory, Item, ItemDirectory, Localized, RawEvent } from '../../contract/v1';
-import { readImage } from './art';
+import { cached, type Shared } from '../reads';
+import { hasPng, readImage } from './art';
 import type { Catalog } from './catalog';
-import { matches, unique } from './names';
+import { matches, optional, unique } from './names';
 
 type Row = {
   id: number;
@@ -40,20 +41,19 @@ function identify(name: string, names: Map<string, number | null>) {
   if (prefix) return { id: Number(prefix[1]), hint: true };
 }
 
-async function metadata(catalog: Catalog) {
+async function metadata(catalog: Catalog, signal: AbortSignal) {
   const tables = new Map<string, Map<number, Row>>();
   const locale = catalog.source.metadata_locale;
   const zh = catalog.nameLanguage('zh');
   const en = catalog.nameLanguage('en');
   if (locale) {
-    for (const language of new Set([locale, 'default', zh, en])) {
-      if (!language) continue;
-      const rows = await catalog
-        .metadata<Row[]>(language, 'items')
-        .then(unique)
-        .catch(() => undefined);
-      if (rows) tables.set(language, rows);
-    }
+    await Promise.all(
+      [...new Set([locale, 'default', zh, en])].map(async (language) => {
+        if (!language) return;
+        const rows = await catalog.metadata<Row[]>(language, 'items', signal).then(unique).catch(optional);
+        if (rows) tables.set(language, rows);
+      }),
+    );
   }
   const local = (locale && tables.get(locale)) || new Map<number, Row>();
   const defaults = tables.get('default') ?? new Map<number, Row>();
@@ -78,23 +78,21 @@ async function metadata(catalog: Catalog) {
       iconPath: row.iconPath,
     });
   }
-  return { names, records, icons: new Map<number, Promise<Uint8Array | undefined>>() };
+  return { names, records, icons: new Set<number>(), images: new Map<string, Shared<Uint8Array | undefined>>() };
 }
 
 // 工作台在切换装备时重新取得目录凭据。只复用本来源的显示资料，位置与事件每次从当前目录统计。
-const cache = new WeakMap<Catalog, ReturnType<typeof metadata>>();
+type Metadata = Awaited<ReturnType<typeof metadata>>;
+const cache = new WeakMap<Catalog, Shared<Metadata>>();
 
-export async function items(catalog: Catalog, directory: Directory): Promise<ItemDirectory> {
+function png(catalog: Catalog, data: Metadata, path: string, signal: AbortSignal) {
+  return cached(data.images, path, signal, (shared) => readImage(catalog, path, 'png', shared)).catch(optional);
+}
+
+export async function items(catalog: Catalog, directory: Directory, signal: AbortSignal): Promise<ItemDirectory> {
   if (!directory.events) throw new Error('请先读取装备事件。');
-  let pending = cache.get(catalog);
-  if (!pending) {
-    pending = metadata(catalog).catch((error) => {
-      cache.delete(catalog);
-      throw error;
-    });
-    cache.set(catalog, pending);
-  }
-  const { names, records, icons } = await pending;
+  const data = await cached(cache, catalog, signal, (shared) => metadata(catalog, shared));
+  const { names, records, icons } = data;
   const warnings = [...(directory.warnings ?? [])];
   if (!records.size) warnings.push('未找到装备资料，已保留原始事件。');
   const result: ItemDirectory = {
@@ -119,19 +117,16 @@ export async function items(catalog: Catalog, directory: Directory): Promise<Ite
     group.set(match.id, events);
     if (!match.hint) result.matched++;
   }
+  const assets = catalog.remote && (confirmed.size || hints.size) ? await catalog.packages('default') : undefined;
   for (const group of [confirmed, hints]) {
     const output = group === confirmed ? result.items : result.hints;
     for (const [id, events] of [...group].sort(([a], [b]) => a - b)) {
       const { iconPath, ...record } = records.get(id)!;
-      if (!icons.has(id))
-        icons.set(
-          id,
-          readImage(catalog, iconPath, 'png').catch(() => undefined),
-        );
+      if (assets ? hasPng(assets, iconPath) : await png(catalog, data, iconPath, signal)) icons.add(id);
       const positions = new Set(events.flatMap((e) => e.targets.map((target) => JSON.stringify(target))));
       output.push({
         ...record,
-        icon: !!(await icons.get(id)),
+        icon: icons.has(id),
         events: events.map((e) => e.name),
         positions: positions.size,
       });
@@ -140,9 +135,10 @@ export async function items(catalog: Catalog, directory: Directory): Promise<Ite
   return result;
 }
 
-export async function itemIcon(catalog: Catalog, id: number): Promise<Uint8Array> {
-  const data = await cache.get(catalog);
-  const image = await data?.icons.get(id);
+export async function itemIcon(catalog: Catalog, id: number, signal: AbortSignal): Promise<Uint8Array> {
+  const task = cache.get(catalog);
+  const data = task && (await task.readers.wait(signal, task.result));
+  const image = data?.icons.has(id) && (await png(catalog, data, data.records.get(id)!.iconPath, signal));
   if (!image) throw Object.assign(new Error('未找到装备图标。'), { error_code: 'item_icon_missing' });
   return new Uint8Array(image);
 }

@@ -101,6 +101,10 @@ export class Listing {
       }
     }
 
+    await files.prefetch(
+      [...paths.keys()].filter((path) => mediaPath(path) || eventBank.test(path)),
+      'headers',
+    );
     for (const [path, numbers] of paths) {
       check();
       if (!mediaPath(path)) continue;
