@@ -29,7 +29,7 @@ import { Selection, scopeKey } from './game/selection';
 import { download, invalid, InvalidDownload, prepare, samples, type Options } from './delivery/download';
 import { Feedback } from './delivery/feedback';
 import { result } from './delivery/report';
-import { preview } from './audio/preview';
+import { preview, PreviewEngine } from './audio/preview';
 
 type Slot = { key: string; controller: AbortController; listing?: Listing };
 function discard(slot: Slot, reason: 'source' | 'closed' = 'source') {
@@ -49,6 +49,7 @@ export function createBackend(resources: Resources): Backend {
   const parameters = new WeakMap<RawTrack, AudioInfo>();
   const sharing = new ReadCache<Target, FamilySide>(4);
   const sources = new Sources(bundle.labels.classic_rift.zh, bundle.revision, reset);
+  const audio = new PreviewEngine();
   let closed = false;
   let current: PreviewSession | undefined;
   // 普通、经典和两组大厅可以并行打开。离开英雄时释放已打开的容器，保留会话选择。
@@ -67,6 +68,7 @@ export function createBackend(resources: Resources): Backend {
   }
   function reset() {
     clearListings();
+    audio.close();
     session.clear();
     sharing.clear();
     submitted.clear();
@@ -521,7 +523,7 @@ export function createBackend(resources: Resources): Backend {
         };
       }
       current?.release();
-      current = preview(position.id + (position.scope.lobby ? '.ogg' : '.wem'), read, ctx.signal, () => {
+      current = preview(audio, position.id + (position.scope.lobby ? '.ogg' : '.wem'), read, ctx.signal, () => {
         current = undefined;
       });
       return current;

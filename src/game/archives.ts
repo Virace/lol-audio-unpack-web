@@ -9,7 +9,7 @@ import {
 } from 'league-tools-web';
 import wasmUrl from 'league-tools-web/all.wasm?url';
 import { ZSTDDecoder } from 'zstddec';
-import { readSignal } from '../reads';
+import { ReadCache, readSignal } from '../reads';
 import type { GameFiles } from './files';
 import { WadFile, type WadPool } from './wad-pool';
 import { prefetchRanges, readWindows, type WindowRange } from './windows';
@@ -47,10 +47,17 @@ const decompress: Decompress = async (codec, bytes, size) => {
   return result;
 };
 
+// 只共享编译结果。当前来源和预备来源各自持有实例、线性内存和解析句柄。
+const modules = new ReadCache<string, WebAssembly.Module>(1);
+
 export async function createTools(signal: AbortSignal) {
-  const response = await fetch(wasmUrl, { signal });
-  if (!response.ok) throw new Error('无法加载 league-tools-web。');
-  const wasm = await instantiate(await response.arrayBuffer());
+  const module = await modules.get(wasmUrl, signal, async (shared) => {
+    const response = await fetch(wasmUrl, { signal: shared });
+    if (!response.ok) throw new Error('无法加载 league-tools-web。');
+    return WebAssembly.compile(await response.arrayBuffer());
+  });
+  signal.throwIfAborted();
+  const wasm = await instantiate(module);
   return { wad: await createWad(wasm), events: await createEvents(wasm), media: await createMedia(wasm) };
 }
 export type Tools = Awaited<ReturnType<typeof createTools>>;
