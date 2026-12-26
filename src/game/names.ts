@@ -10,6 +10,7 @@ type Linked = RecordId & { relatedPrimeItemId?: number; relatedPrimeContentId?: 
 export type Skin = Linked & {
   name: string;
   chromas?: Skin[];
+  questSkinInfo?: { tiers?: Skin[] } | null;
   skinLines?: { id: number }[];
   splashPath?: string;
   uncenteredSplashPath?: string;
@@ -62,17 +63,23 @@ function heroName(hero: Hero, language: string): Text {
 function indexDetails(data: Data, hero: Hero) {
   if (!matches(hero, data) || data.alias.toLowerCase() !== hero.alias.toLowerCase())
     throw new UnverifiedAsset('皮肤详情和英雄名单不一致。');
-  const skins = new Map<number, { row: Skin; parent?: number }>();
-  function add(row: Skin, parent?: number) {
+  type Kind = 'main' | 'chroma' | 'tier';
+  const skins = new Map<number, { row: Skin; kind: Kind; parent?: number }>();
+  function add(row: Skin, kind: Kind, parent?: number) {
     const number = row.id - hero.id * 1000;
     if (!Number.isInteger(row.id) || number < 0 || number > 999 || skins.has(number))
       throw new Error('无法核实皮肤编号 · ' + row.id);
-    skins.set(number, { row, parent });
+    skins.set(number, { row, kind, parent });
     return number;
   }
   for (const row of data.skins) {
-    const parent = add(row);
-    for (const chroma of row.chromas ?? []) add(chroma, parent);
+    const parent = add(row, 'main');
+    for (const chroma of row.chromas ?? []) add(chroma, 'chroma', parent);
+    for (const [index, tier] of (row.questSkinInfo?.tiers ?? []).entries()) {
+      // 首阶段可以复用主款编号。保留主款的内容 ID 和关联资料，其他重号仍按冲突处理。
+      if (index === 0 && matches(row, tier)) continue;
+      add(tier, 'tier', parent);
+    }
   }
   if (skins.get(0)?.parent !== undefined || !skins.has(0)) throw new Error('未找到原皮肤 · ' + hero.alias);
   const spells = new Map<string, Spell>();
@@ -318,11 +325,13 @@ export class Names {
       }
       ability_names[lang] = labels;
       for (const skin of skins) {
+        const original = main.skins.get(skin.skin)!;
         const other = data.skins.get(skin.skin);
         if (
           other &&
-          other.parent === main.skins.get(skin.skin)!.parent &&
-          matches(main.skins.get(skin.skin)!.row, other.row) &&
+          other.kind === original.kind &&
+          other.parent === original.parent &&
+          matches(original.row, other.row) &&
           other.row.name
         )
           skin.localized![lang] = { name: other.row.name };
@@ -352,10 +361,10 @@ export class Names {
   async subject(entry: Entry, number?: number, signal?: AbortSignal): Promise<Subject | undefined> {
     const { name, title, localized } = entry;
     if (number === undefined) return { kind: 'champion', name, title, localized };
-    // 事件明确指向主款时，缺失、冲突或只有炫彩均不能改挂到英雄或原皮。
+    // 事件明确指向主款时，不能用炫彩或阶段代替。
     const profile = await this.details(entry.number!, signal).catch(optional);
     const skin = profile?.details.skins.find(
-      (s) => s.skin === number && profile.skins.get(number)?.parent === undefined,
+      (s) => s.skin === number && profile.skins.get(number)?.kind === 'main',
     );
     if (!profile || !skin?.name) return;
     const ids = profile.lines.get(number) ?? [];
