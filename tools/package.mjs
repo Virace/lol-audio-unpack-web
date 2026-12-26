@@ -72,7 +72,7 @@ if (source) {
     assert.deepEqual(info.api, api);
     const cdn = info.capabilities.riotCdn;
     assert(Array.isArray(cdn?.manifests) && typeof provider.inspectManifest === 'function');
-    // 工作台只有在握手带有成对候选时才会读取在线选版表。
+    // 部署版工作台直接展示后端候选，手填和文件入口不能替代可选版本。
     assert(Array.isArray(cdn.pairs) && cdn.pairs.length > 0);
     const delivery = info.capabilities.delivery;
     assert(delivery?.zip && delivery.progress && delivery.partialZip);

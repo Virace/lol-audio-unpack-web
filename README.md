@@ -16,7 +16,7 @@
 
 ## 接入工作台
 
-本仓当前实现工作台 **API 1.3**、资源格式 **1**，最低适配工作台 **1.1.0**。完整协议与可选能力定义见 [工作台 v1 契约](https://github.com/Virace/lol-audio-unpack-workbench/tree/main/contract/v1)。
+本仓当前实现工作台 **API 1.3**、资源格式 **1**。接入请使用已发布的 [工作台 1.2.0](https://github.com/Virace/lol-audio-unpack-workbench/releases/tag/v1.2.0)，协议与可选能力见[同版 v1 契约](https://github.com/Virace/lol-audio-unpack-workbench/tree/v1.2.0/contract/v1)。
 
 以下示例假定宿主将本仓构建产物 `dist/` 部署在 `backend/`，工作台接入包放在 `workbench/`，并在同级提供配套资源 `lau-resources-v1.json`：
 

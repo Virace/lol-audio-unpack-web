@@ -83,7 +83,7 @@ export type Feature =
   | 'retry';
 
 export interface Capabilities {
-  /** 1.1 提供单 GAME。1.2 另声明 pairs 时支持成对检测。空数组表示只接收手动输入。 */
+  /** 默认提供单 GAME。声明 pairs 时支持成对检测。空数组表示只接收手动输入。 */
   riotCdn?: { manifests: ManifestEntry[]; pairs?: ManifestPair[] };
   sources: ('game' | 'library')[];
   targets: ('champion' | 'map' | 'item')[];
@@ -139,7 +139,7 @@ export type Authorization =
 export type ManifestEntry = { manifest_id: string; version: string };
 export type ManifestPair = { game: ManifestEntry; lcu: ManifestEntry };
 export type ManifestPart = { manifest_id: string } | { file: Uint8Array<ArrayBuffer> };
-/** 省略 LCU 时使用 1.1 的顶层单份输入。成对输入中每个角色独立使用 ID 或文件。 */
+/** 省略 LCU 时使用顶层单份输入。成对输入中每个角色独立使用 ID 或文件。 */
 export type ManifestInput = (ManifestPart | { game: ManifestPart; lcu: ManifestPart }) & {
   bundle_url?: string;
 };

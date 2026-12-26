@@ -74,14 +74,16 @@ export function createBackend(resources: Resources): Backend {
     if (!sources.catalog) throw new Error('请重新选择游戏目录。');
     return sources.catalog;
   }
+  function sourceCheck(client: Catalog, ctx: CallContext) {
+    return guard(client.signal(ctx.signal), () => {
+      if (source(ctx) !== client) throw new DOMException('来源已变化。', 'AbortError');
+    });
+  }
   function request(scope: TrackScope, ctx: CallContext, background = false) {
     ctx = observed(ctx, background);
     const client = source(ctx);
     client.validate(scope);
-    const verify = () => {
-      if (source(ctx) !== client) throw new DOMException('来源已变化。', 'AbortError');
-    };
-    return { client, verify: guard(client.signal(ctx.signal), verify) };
+    return { client, verify: sourceCheck(client, ctx) };
   }
   function variant(client: Catalog, scope: TrackScope & { classic: string }) {
     const ordinary = client.target(scope);
@@ -106,21 +108,22 @@ export function createBackend(resources: Resources): Backend {
         active.delete(id);
       }
   }
-  function reserve(target: Target, scope: TrackScope, ctx: CallContext) {
+  function slotCheck(client: Catalog, id: string, slot: Slot, ctx: CallContext) {
+    return guard(client.signal(ctx.signal, slot.controller.signal), () => {
+      check(ctx);
+      if (active.get(id) !== slot) throw new DOMException('当前查询已切换。', 'AbortError');
+    });
+  }
+  function reserve(target: Target, scope: TrackScope, ctx: CallContext, key = scopeKey(scope)) {
     const id = slotId(target, scope.lobby);
-    const slot: Slot = { key: scopeKey(scope), controller: new AbortController() };
+    const slot: Slot = { key, controller: new AbortController() };
     const previous = active.get(id);
     if (previous) {
       current?.release();
       discard(previous);
     }
     active.set(id, slot);
-    const verify = () => {
-      check(ctx);
-      if (active.get(id) !== slot) throw new DOMException('当前查询已切换。', 'AbortError');
-    };
-    const signal = source(ctx).signal(ctx.signal, slot.controller.signal);
-    return { slot, verify: guard(signal, verify) };
+    return { slot, verify: slotCheck(source(ctx), id, slot, ctx) };
   }
   function activeListing(scope: TrackScope, ctx: CallContext) {
     const client = source(ctx);
@@ -128,32 +131,15 @@ export function createBackend(resources: Resources): Backend {
     const id = slotId(target, scope.lobby);
     const slot = active.get(id);
     if (!slot?.listing || slot.key !== scopeKey(scope)) throw new Error('当前目录已变更，请重新选择。');
-    function verify() {
-      check(ctx);
-      if (active.get(id) !== slot) throw new DOMException('当前查询已切换。', 'AbortError');
-    }
-    return {
-      client,
-      target,
-      listing: slot.listing,
-      verify: guard(client.signal(ctx.signal, slot.controller.signal), verify),
-    };
+    return { client, target, listing: slot.listing, verify: slotCheck(client, id, slot, ctx) };
   }
-  function locate(item: Position, ctx: CallContext) {
-    const { listing, verify } = activeListing(item.scope, ctx);
-    const clip = listing.locate(item);
-    return {
-      ...clip,
-      verify,
-      async read(signal?: AbortSignal) {
-        verify();
-        await clip.verifySource();
-        verify();
-        const bytes = await clip.read(signal ? readSignal(verify.signal, signal) : verify.signal);
-        verify();
-        return bytes;
-      },
-    };
+  async function readClip(clip: ReturnType<Listing['locate']>, verify: Check, signal?: AbortSignal) {
+    verify();
+    await clip.verifySource();
+    verify();
+    const bytes = await clip.read(signal ? readSignal(verify.signal, signal) : verify.signal);
+    verify();
+    return bytes;
   }
 
   function job(ctx: CallContext) {
@@ -164,9 +150,7 @@ export function createBackend(resources: Resources): Backend {
       language: ctx.language,
       session,
       active: (item: Position) => active.get(slotId(client.target(item.scope), item.scope.lobby))?.listing,
-      check: guard(client.signal(ctx.signal), () => {
-        if (source(ctx) !== client) throw new DOMException('来源已变化。', 'AbortError');
-      }),
+      check: sourceCheck(client, ctx),
     };
   }
 
@@ -198,7 +182,6 @@ export function createBackend(resources: Resources): Backend {
             'browserPreferences',
             'prepareSource',
             'readProgress',
-            'bookmarks',
             'exportPreview',
             'lobby',
             'relations',
@@ -284,7 +267,7 @@ export function createBackend(resources: Resources): Backend {
         return { unchanged: true, stamp: scope.known_stamp };
       }
       if (!scope.lobby) replaceMedia(scope);
-      const { slot, verify: checkListing } = reserve(target, scope, ctx);
+      const { slot, verify: checkListing } = reserve(target, scope, ctx, key);
       const listing = await Listing.open(client, target, scope, checkListing);
       try {
         checkListing();
@@ -293,7 +276,7 @@ export function createBackend(resources: Resources): Backend {
           checkListing();
         }
         slot.listing = listing;
-        session.issue(scope, listing);
+        session.issue(slot.key, listing);
         return structuredClone(listing.directory);
       } catch (error) {
         listing.close();
@@ -345,7 +328,6 @@ export function createBackend(resources: Resources): Backend {
       async familyMedia(input, ctx) {
         ctx = observed(ctx);
         const client = source(ctx);
-        client.validate(input);
         const classic = variant(client, input);
         if (!input.champion_skins?.length || !input.classic_skins?.length) throw new Error('请选择两侧的皮肤。');
         const { source_ref, source_stamp, locale } = input;
@@ -373,8 +355,8 @@ export function createBackend(resources: Resources): Backend {
           checkBoth();
           a.slot.listing = left;
           b.slot.listing = right;
-          session.issue(first, left);
-          session.issue(second, right);
+          session.issue(a.slot.key, left);
+          session.issue(b.slot.key, right);
           return structuredClone([
             { ...left.directory, events },
             { ...right.directory, events: other },
@@ -451,7 +433,7 @@ export function createBackend(resources: Resources): Backend {
         // 按位置逐条打开，避免同时保留整批原件。缓存仅跟随本次目录中的轨道对象。
         for (const item of items) {
           try {
-            const clip = locate({ ...item, scope, stamp }, ctx);
+            const clip = listing.locate({ ...item, scope, stamp });
             if (clip.track.fragment) {
               const error =
                 ctx.language === 'en'
@@ -464,7 +446,7 @@ export function createBackend(resources: Resources): Backend {
             if (info && client.remote) cacheNotice(verify.signal, scope.lobby ? 'LCU' : 'GAME');
             if (!info) {
               const decoder = await import('./audio/decode');
-              info = await decoder.parameters(await clip.read(), clip.filename);
+              info = await decoder.parameters(await readClip(clip, verify), clip.filename);
               parameters.set(clip.track, info);
             }
             results.push({ ...info });
@@ -495,25 +477,27 @@ export function createBackend(resources: Resources): Backend {
       if (save) throw new Error('浏览器模式不支持自动入库。');
       const task = job(ctx);
       const position = structuredClone(item);
-      session.validate(task.client, position);
-      const here = task.active(position);
-      const local = here?.directory.stamp === position.stamp ? locate(position, ctx) : undefined;
-      const fragment = '这是预加载片段，请选择完整来源。';
-      if (local?.track.fragment) throw new Error(fragment);
-      const read =
-        local?.read ??
-        ((signal: AbortSignal) => {
+      const target = session.validate(task.client, position);
+      const id = slotId(target, position.scope.lobby);
+      const slot = active.get(id);
+      const playable = (listing: Listing, item: Position) => {
+        const clip = listing.locate(item);
+        if (clip.track.fragment) throw new Error('这是预加载片段，请选择完整来源。');
+        return clip;
+      };
+      let read: (signal: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>;
+      if (slot?.listing && slot.listing.directory.stamp === position.stamp) {
+        const clip = playable(slot.listing, position);
+        const verify = slotCheck(task.client, id, slot, ctx);
+        read = (signal: AbortSignal) => readClip(clip, verify, signal);
+      } else {
+        read = (signal: AbortSignal) => {
           const check = guard(readSignal(signal, task.check.signal), task.check);
-          return session.use(task.client, position, check, async (listing) => {
-            const clip = listing.locate({ ...position, stamp: listing.directory.stamp });
-            if (clip.track.fragment) throw new Error(fragment);
-            await clip.verifySource();
-            check();
-            const data = await clip.read(check.signal);
-            check();
-            return data;
-          });
-        });
+          return session.use(task.client, position, check, (listing) =>
+            readClip(playable(listing, { ...position, stamp: listing.directory.stamp }), check),
+          );
+        };
+      }
       current?.release();
       current = preview(position.id + (position.scope.lobby ? '.ogg' : '.wem'), read, ctx.signal, () => {
         current = undefined;
@@ -527,7 +511,6 @@ export function createBackend(resources: Resources): Backend {
       if (input.target !== 'download') return { status: 'unsupported' };
       if (!input.submission || submitted.has(input.submission)) return { status: 'expired' };
       const options: Options = structuredClone(input);
-      options.naming_language ??= ctx.language;
       const error = invalid(options);
       if (error) return error;
       const task = job(ctx);
