@@ -33,7 +33,7 @@ npm run package
 
 ## 本地配对预览
 
-工作台展示当前后端提供的列表。用 `--backend-only` 按部署模式核对候选、手填、检测、打开和切源。根 `/versions.json` 标识装配组合。
+工作台展示当前后端提供的列表。新版装配器直接用 `aube run site <工作台清单> <后端清单> --serve` 预览。使用工作台 1.2.0 发布时的旧装配器复查时，加 `--backend-only` 排除当时的预览样本。核对候选、手填、检测、打开和切源。根 `/versions.json` 标识装配组合。
 
 将本仓 `release/` 下的清单、后端 ZIP 与资源 JSON 交给 [lol-audio-unpack-workbench](https://github.com/Virace/lol-audio-unpack-workbench) 的站点装配脚本（`aube run site`）即可在本地启动同源预览服务。预览服务须应用站点的 `_headers` 响应头，不能用忽略响应头的普通静态服务替代。
 
