@@ -92,8 +92,8 @@ function indexDetails(data: Data, hero: Hero) {
     seen.add(key);
   }
   if (data.passive?.name) spells.set('P', data.passive);
-  const { contentId, relatedPrimeItemId, relatedPrimeContentId } = data;
-  return { skins, spells, contentId, relatedPrimeItemId, relatedPrimeContentId };
+  const { alias, contentId, relatedPrimeItemId, relatedPrimeContentId } = data;
+  return { skins, spells, alias, contentId, relatedPrimeItemId, relatedPrimeContentId };
 }
 
 // 可选资料不存在时保留原文。远端区间读取失败时不能把临时故障缓存成缺少译名。
@@ -229,13 +229,12 @@ export class Names {
   }
 
   async prime(hero: Hero, signal?: AbortSignal) {
-    const data = await this.read<Data>(this.source.language, 'champions/' + hero.id, signal);
-    if (!hero.contentId || hero.contentId !== data.contentId || data.id !== hero.id || data.alias !== hero.alias)
-      return;
+    const data = await this.index(this.source.language, hero.id, signal);
+    if (!hero.contentId || hero.contentId !== data.contentId || data.alias !== hero.alias) return;
     if (data.relatedPrimeItemId === undefined) return;
     const prime = this.source.heroes.get(data.relatedPrimeItemId);
     if (!prime?.contentId || prime.contentId !== data.relatedPrimeContentId) return;
-    this.numbers.set(hero.id, [...indexDetails(data, hero).skins.keys()]);
+    this.numbers.set(hero.id, [...data.skins.keys()]);
     return prime;
   }
 

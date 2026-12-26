@@ -89,13 +89,6 @@ export function createBackend(resources: Resources): Backend {
     client.validate(scope);
     return { client, verify: sourceCheck(client, ctx) };
   }
-  function variant(client: Catalog, scope: TrackScope & { classic: string }) {
-    const ordinary = client.target(scope);
-    const classic = client.target({ ...scope, champion: scope.classic });
-    if (!classic.prime || classic.prime.alias !== ordinary.alias || classic.prime.id !== ordinary.id)
-      throw new Error('无法核实两种模式的英雄关联。');
-    return classic;
-  }
   function switchTo(target: Target) {
     const next = subjectId(target);
     if (subject !== next) clearListings();
@@ -344,14 +337,17 @@ export function createBackend(resources: Resources): Backend {
       },
       async skinFamily(scope, ctx) {
         const { client, verify } = request(scope, ctx);
-        const classic = variant(client, scope);
+        const classic = await client.variant(scope, verify.signal);
+        verify();
         return structuredClone(await inspect(client, classic, verify, (banks) => family(banks, classic)));
       },
       async familyMedia(input, ctx) {
         ctx = observed(ctx);
         const client = source(ctx);
-        const classic = variant(client, input);
+        const verify = sourceCheck(client, ctx);
         if (!input.champion_skins?.length || !input.classic_skins?.length) throw new Error('请选择两侧的皮肤。');
+        const classic = await client.variant(input, verify.signal);
+        verify();
         const { source_ref, source_stamp, locale } = input;
         const base = { source_ref, source_stamp, locale };
         const first = { ...base, champion: input.champion, skin_ids: input.champion_skins };
