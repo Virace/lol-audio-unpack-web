@@ -18,7 +18,7 @@ import { inspect, locateMedia, ownership, skinIds } from './game/banks';
 import { family, skinSharing } from './game/sharing';
 import { cover } from './game/art';
 import { items, itemIcon } from './game/items';
-import { candidates } from './cdn/sessions';
+import { candidates, VersionList } from './cdn/candidates';
 import { cacheNotice, observed, stopReading } from './cdn/feedback';
 import { failure } from './cdn/transport';
 import { Sources } from './sources';
@@ -42,6 +42,7 @@ const subjectId = (target: Target) => target.prime?.alias ?? target.alias;
 export function createBackend(resources: Resources): Backend {
   if (resources.format !== 1 || !resources.revision) throw new Error('需要工作台格式 1 的完整业务资料。');
   const bundle = structuredClone(resources);
+  const versions = new VersionList();
   const submitted = new Set<string>();
   const session = new Selection();
   const parameters = new WeakMap<RawTrack, AudioInfo>();
@@ -214,6 +215,12 @@ export function createBackend(resources: Resources): Backend {
       check(ctx);
       if (revision !== bundle.revision) throw new Error('业务资料版本已变化，请重新加载。');
       return structuredClone(bundle);
+    },
+    async manifestVersions(ctx) {
+      check(ctx);
+      const result = await versions.read(ctx);
+      check(ctx);
+      return result;
     },
     async inspectManifest(input, ctx) {
       check(ctx);
@@ -533,6 +540,7 @@ export function createBackend(resources: Resources): Backend {
     },
     close() {
       closed = true;
+      versions.close();
       reset();
       sources.close();
     },

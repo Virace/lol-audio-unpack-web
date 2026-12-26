@@ -33,7 +33,9 @@ npm run package
 
 ## 本地配对预览
 
-工作台展示当前后端提供的列表。新版装配器直接用 `aube run site <工作台清单> <后端清单> --serve` 预览。使用工作台 1.2.0 发布时的旧装配器复查时，加 `--backend-only` 排除当时的预览样本。核对候选、手填、检测、打开和切源。根 `/versions.json` 标识装配组合。
+新版装配器直接用 `aube run site <工作台清单> <后端清单> --serve` 预览。使用工作台 1.2.0 发布时的旧装配器复查时，加 `--backend-only` 排除当时的预览样本。
+
+验证[动态版本列表](README.md#riot-cdn-版本列表)时，选用已接入 `manifestVersions` 的工作台。通过同源反向代理把 `/audio-data/v1/versions.json` 交给版本服务，其余请求交给预览服务并保留响应头。核对首次展开与再次展开的响应、候选顺序、双 ID、取消、手填、检测和打开。直接使用无版本服务的预览地址可验证首次失败时的随包候选。根 `/versions.json` 标识装配组合，其中 `wasm.pairs` 只统计离线握手时的随包候选。
 
 将本仓 `release/` 下的清单、后端 ZIP 与资源 JSON 交给 [lol-audio-unpack-workbench](https://github.com/Virace/lol-audio-unpack-workbench) 的站点装配脚本（`aube run site`）即可在本地启动同源预览服务。预览服务须应用站点的 `_headers` 响应头，不能用忽略响应头的普通静态服务替代。
 
