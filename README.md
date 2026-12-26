@@ -49,11 +49,10 @@ uv run --locked python -B -m lol_audio_unpack.web.resources --output lau-resourc
 
 ~~~powershell
 npm ci
-npm run check
 npm run build
 ~~~
 
-- `npm run check`：执行 TypeScript 类型检查。
+- `npm run check` 适合单独检查 TypeScript 类型。完整构建已包含这一步。
 - `npm run build`：类型检查、构建 `dist/` 并生成第三方许可声明 `dist/NOTICE.txt`。
 - `npm run package`：生成可发布的后端 ZIP 与清单，详见 [发行说明](RELEASING.md)。
 
