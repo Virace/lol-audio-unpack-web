@@ -23,7 +23,8 @@ export class BundleFeedback {
       rangeCheck: 'content',
       fetch: async (url, options) => {
         const transfer = options?.signal && this.sources.get(options.signal);
-        const response = await fetchRiot(url, options);
+        // 浏览器 HTTP 缓存可能让同一 URL 的不同 Range 排队。分片共享和复用交给绑定。
+        const response = await fetchRiot(url, { ...options, cache: 'no-store' });
         if (!transfer) return response;
         transfer.headers(response);
         if (response.status !== 206 || !response.body) return response;

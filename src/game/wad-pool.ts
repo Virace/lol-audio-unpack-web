@@ -9,7 +9,7 @@ type Access = { start: bigint; end: bigint; signal: AbortSignal; done: Promise<v
 // 同包不同条目仍可并行；有物理重叠的读按次序使用绑定，避免把取消或计量串给另一方。
 export class WadFile {
   private active = new Set<Access>();
-  private loading = new ReadCache<number, Uint8Array>(0);
+  private loading = new ReadCache<number | string, Uint8Array>(0);
   wad!: Wad;
 
   constructor(
@@ -51,11 +51,15 @@ export class WadFile {
     throw new Error('无法核实 WAD 区间对应的条目。');
   }
 
-  private async run<T>(entry: WadEntry, signal: AbortSignal, read: () => Promise<T>) {
+  private async run<T>(
+    range: Pick<WadEntry, 'offset' | 'compressedSize'>,
+    signal: AbortSignal,
+    read: () => Promise<T>,
+  ) {
     signal.throwIfAborted();
     if (!this.remote) return read();
-    const start = entry.offset;
-    const end = start + BigInt(entry.compressedSize);
+    const start = range.offset;
+    const end = start + BigInt(range.compressedSize);
     for (;;) {
       const busy = [...this.active].find((job) => job.start < end && job.end > start);
       if (!busy) break;
@@ -81,15 +85,43 @@ export class WadFile {
   }
 
   async window(entry: WadEntry, signal: () => AbortSignal): Promise<EntryWindow> {
-    const view = await this.run(entry, signal(), () => this.wad.openEntry(entry));
+    const direct = entry.type === 0 && entry.size === entry.compressedSize;
+    // 直存条目创建窗口不读正文，不能在这里占满整份 BNK 的物理区间。
+    signal().throwIfAborted();
+    const view = direct
+      ? await this.wad.openEntry(entry)
+      : await this.run(entry, signal(), () => this.wad.openEntry(entry));
     if (!this.remote) return view;
+    let pending = 0;
+    let closed = false;
     return {
       size: view.size,
       get version() {
         return view.version;
       },
-      readAt: (offset, length) => this.run(entry, signal(), () => view.readAt(offset, length)),
-      close: () => view.close(),
+      readAt: (offset, length) => {
+        if (closed) return Promise.reject(new Error('条目窗口已关闭。'));
+        const request = signal();
+        if (!direct) return this.run(entry, request, () => view.readAt(offset, length));
+        // 直存条目只锁实际区间。多个窗口同时核对同一个容器头时，共享本次读取和重试。
+        const range = { offset: entry.offset + offset, compressedSize: length };
+        const load = async (owner: AbortSignal) => {
+          pending++;
+          try {
+            return await this.run(range, owner, () => view.readAt(offset, length));
+          } finally {
+            // 最先打开窗口的调用可能已经取消，仍需为其他订阅者读完当前区间。
+            pending--;
+            if (!pending && closed) view.close();
+          }
+        };
+        if (batchOf(request)) return load(request);
+        return this.loading.get(entry.ordinal + '/' + offset + '/' + length, request, load);
+      },
+      close: () => {
+        closed = true;
+        if (!pending) view.close();
+      },
     };
   }
 

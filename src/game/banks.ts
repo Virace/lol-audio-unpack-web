@@ -1,4 +1,4 @@
-import type { BankUnit, EntryWindow, MediaArchive, MediaRecord } from 'league-tools-web';
+import type { BankUnit, MediaArchive, MediaRecord } from 'league-tools-web';
 import type { LocationHit, Owner, RawTrack, Skin } from '../../contract/v1';
 import type { Archives, Check, Origin } from './archives';
 import type { Catalog, Target } from './catalog';
@@ -17,10 +17,9 @@ export function kind(path: string): RawTrack['type'] {
   return 'other';
 }
 
-type Part = {
+type Part = Awaited<ReturnType<Archives['window']>> & {
   name: string;
   archive: MediaArchive;
-  input: EntryWindow;
   records: readonly MediaRecord[];
   damaged: Set<number>;
 };
@@ -144,7 +143,7 @@ export class Banks {
   }
 
   private async openPart(hit: Origin, key: string) {
-    const input = await this.files.window(hit);
+    const { input, read } = await this.files.window(hit);
     const { media } = this.catalog.tools;
     let archive: MediaArchive | undefined;
     try {
@@ -154,7 +153,7 @@ export class Banks {
       this.check();
       // 并行读取中另一条失败时，本次查询可能先于窗口关闭。共享 WAD 不负责保管这些窗口。
       if (this.closed) throw new DOMException('查询已关闭。', 'AbortError');
-      const part: Part = { name: hit.name, archive, input, records: archive.files, damaged: new Set() };
+      const part: Part = { name: hit.name, archive, input, read, records: archive.files, damaged: new Set() };
       if ('hasData' in opened) {
         if (!opened.hasData && opened.files.length) throw new Error('媒体库缺少 DATA · ' + hit.path);
         for (const issue of opened.recoveryIssues) part.damaged.add(issue.offset);

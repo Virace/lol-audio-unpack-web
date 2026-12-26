@@ -228,7 +228,7 @@ export class Listing {
           warnings.push(source + ' · ' + (err as Error).message);
           continue;
         }
-        const { archive, records, damaged } = result.part;
+        const { archive, records, damaged, read } = result.part;
         if (parallel && /\.wpk$/i.test(path)) packs.set(archive, hit);
         opened.push(archive);
         if (damaged.size) warnings.push('媒体目录恢复不完整 · ' + source);
@@ -241,8 +241,16 @@ export class Listing {
           if (ids.length > 1) track.skins = sorted(paths.get(path)!);
           if (basePaths.has(path.toLowerCase())) track.base = true;
           if (damaged.has(record.offset)) track.issue = '该媒体位置恢复不完整。';
-          this.add({ track, verify: () => catalog.verify(hit.name), read: () => archive.readWem(record) });
-          if (rememberMap || storage) recordsToSave.push({ track, name: hit.name, path, offset: record.offset });
+          const saved = { track, name: hit.name, path, offset: record.offset };
+          const original = () => archive.readWem(record);
+          this.add({
+            track,
+            verify: () => catalog.verify(hit.name),
+            // 绑定的单个窗口串行复用解压状态。忙时按已核实的位置另开窗口，共用 WAD 和分片缓存。
+            read: (signal) =>
+              signal ? read(signal, original, () => readSavedTrack(catalog, saved, signal)) : original(),
+          });
+          if (rememberMap || storage) recordsToSave.push(saved);
           const places = positions.get(id) ?? [];
           places.push({ track, path, archive });
           positions.set(id, places);
@@ -489,7 +497,6 @@ export class Listing {
     )
       throw new Error('媒体位置已失效，请重新选择。');
     const { track } = clip;
-    const files = this.banks?.files;
     const filename = track.id + (track.lobby ? '.ogg' : '.wem');
     return {
       track,
@@ -497,7 +504,7 @@ export class Listing {
       verifySource: clip.verify,
       async read(signal?: AbortSignal) {
         if (!track.bytes || track.bytes > maxBytes) throw new Error('原件长度超出读取范围。');
-        const data = await (files ? files.read(signal, clip.read) : clip.read(signal));
+        const data = await clip.read(signal);
         if (data.length !== track.bytes) throw new Error('原件长度与记录不符。');
         if (track.lobby && new TextDecoder().decode(data.subarray(0, 4)) !== 'OggS')
           throw new Error('大厅原件缺少 Ogg 文件头。');
