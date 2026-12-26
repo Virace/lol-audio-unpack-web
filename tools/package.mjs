@@ -71,9 +71,10 @@ if (source) {
     });
     assert.deepEqual(info.api, api);
     const cdn = info.capabilities.riotCdn;
-    assert(Array.isArray(cdn?.manifests) && typeof provider.inspectManifest === 'function');
-    // 部署版工作台直接展示后端候选，手填和文件入口不能替代可选版本。
-    assert(Array.isArray(cdn.pairs) && cdn.pairs.length > 0);
+    assert(cdn?.versions === true && typeof provider.manifestVersions === 'function');
+    assert(typeof provider.inspectManifest === 'function');
+    assert.deepEqual(cdn.manifests, []);
+    assert.deepEqual(cdn.pairs, []);
     const delivery = info.capabilities.delivery;
     assert(delivery?.zip && delivery.progress && delivery.partialZip);
     assert.equal(info.backend.version, version);
@@ -88,7 +89,7 @@ const manifest = {
   commit,
   backend: version,
   api,
-  min_workbench: '1.1.0',
+  min_workbench: '1.3.0',
   resources,
   dependencies: project.dependencies,
   module: 'dist/backend.js',

@@ -16,7 +16,7 @@
 
 ## 接入工作台
 
-本仓当前实现工作台 **API 1.3**、资源格式 **1**。已发布的 [工作台 1.2.0](https://github.com/Virace/lol-audio-unpack-workbench/releases/tag/v1.2.0) 支持随包版本候选。[动态版本列表](#riot-cdn-版本列表)需搭配支持 `riotCdn.versions` 的工作台构建。
+本仓当前实现工作台 **API 1.3**、资源格式 **1**，最低工作台版本为 **1.3.0**。后端通过 `riotCdn.versions` 提供[动态版本列表](#riot-cdn-版本列表)，不再内置候选。
 
 以下示例假定宿主将本仓构建产物 `dist/` 部署在 `backend/`，工作台接入包放在 `workbench/`，并在同级提供配套资源 `lau-resources-v1.json`：
 
@@ -45,11 +45,13 @@ uv run --locked python -B -m lol_audio_unpack.web.resources --output lau-resourc
 
 ### Riot CDN 版本列表
 
-每次展开版本菜单时，工作台调用 `backend.manifestVersions(ctx)`。后端请求同源 `/audio-data/v1/versions.json`，用 ETag 复核更新。该路径可由独立 Worker 提供。启动和握手不读版本表，选择版本后点击「检测可用性」才核实清单和配音。
+进入新增 CDN 清单表单时，工作台调用 `backend.manifestVersions(ctx)`。每次调用都会请求同源 `/audio-data/v1/versions.json`，该路径可由独立 Worker 提供。启动和握手不读版本表，选择版本后点击「检测可用性」才核实清单和配音。
 
 版本表包含按主次号数值升序的 `live` 数组和同格式的单条 `pbe` 记录或 `null`。每行只含 `patch`（例如 `16.24`）、`gameId` 和 `lcuId`（两个不同的 16 位大写十六进制字符串）。正式服每个补丁只出现一次，双 ID 组合不能重复。菜单先列当前 PBE，再从新到旧列出正式服。
 
-更新失败时，显示当前会话中最近一次成功获取的正式服列表。首次获取失败则使用随包候选，重新展开即可重试。有效空表不会补入随包候选，仍可手填 ID 或选择文件。
+浏览器在 IndexedDB 中只保留最近一次通过校验的版本表及其 ETag。再次请求时带上已有的 ETag，服务返回 304 时直接复用。合法空表会替换旧表。无法持久化时，当前会话仍可复用刚获取的列表。
+
+更新失败时只在控制台记录原因，沿用缓存中的正式服候选。没有可用候选时可手填 ID 或选择文件，重新进入新增表单即可重试。取消请求保留原有状态。
 
 ## 本地构建
 

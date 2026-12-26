@@ -18,7 +18,7 @@ import { inspect, locateMedia, ownership, skinIds } from './game/banks';
 import { family, skinSharing } from './game/sharing';
 import { cover } from './game/art';
 import { items, itemIcon } from './game/items';
-import { candidates, VersionList } from './cdn/candidates';
+import { VersionList } from './cdn/candidates';
 import { cacheNotice, observed, stopReading } from './cdn/feedback';
 import { failure } from './cdn/transport';
 import { Sources } from './sources';
@@ -175,7 +175,7 @@ export function createBackend(resources: Resources): Backend {
         backend: { name: 'LAU WASM', version },
         resources: { format: bundle.format, revision: bundle.revision },
         capabilities: {
-          riotCdn: structuredClone(candidates),
+          riotCdn: { manifests: [], pairs: [], versions: true },
           sources: ['game'],
           targets: ['champion', 'map', 'item'],
           selection: 'session',
