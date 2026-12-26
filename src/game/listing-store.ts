@@ -5,6 +5,7 @@ import { kind, maxBytes, mediaPath } from './banks';
 import type { Catalog, Target } from './catalog';
 import { champs } from './files';
 import { namingTag, restoreDialogue } from './semantics';
+import { workSlice } from './work-slice';
 import { mediaPosition, type SavedTrack } from './snapshot';
 
 // 目录结构、解析或事件规则变化时升级。业务资料另用宿主提供的修订号隔离。
@@ -17,6 +18,35 @@ type Stored = {
 };
 
 export type ListingCache = ReturnType<ListingStore['forScope']>;
+
+// 保持原有 JSON 格式。分段编码，避免同时构造第二份完整的轨道数组和整份目录字符串。
+async function encode(records: SavedTrack[], events: RawEvent[] | undefined, signal: AbortSignal) {
+  const checkpoint = workSlice(signal);
+  const parts: string[] = ['{"tracks":['];
+  const dialogue: number[] = [];
+  for (let start = 0; start < records.length; start += 1024) {
+    const pause = checkpoint();
+    if (pause) await pause;
+    const tracks = records.slice(start, start + 1024).map(({ track, offset }) => ({ ...track, position: offset }));
+    if (start) parts.push(',');
+    parts.push(JSON.stringify(tracks).slice(1, -1));
+  }
+  if (events) {
+    parts.push('],"events":[');
+    for (let start = 0; start < events.length; start += 1024) {
+      const pause = checkpoint();
+      if (pause) await pause;
+      const rows = events.slice(start, start + 1024);
+      rows.forEach((row, i) => {
+        if (namingTag(row) !== row.tag) dialogue.push(start + i);
+      });
+      if (start) parts.push(',');
+      parts.push(JSON.stringify(rows).slice(1, -1));
+    }
+  }
+  parts.push('],"dialogue":', JSON.stringify(dialogue), '}');
+  return new Blob(parts);
+}
 
 async function expand(bytes: Uint8Array<ArrayBuffer>, signal: AbortSignal) {
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'), { signal });
@@ -31,11 +61,14 @@ async function expand(bytes: Uint8Array<ArrayBuffer>, signal: AbortSignal) {
   return JSON.parse(text + decoder.decode()) as Stored;
 }
 
-function restore(data: Stored, catalog: Catalog, target: Target) {
+async function restore(data: Stored, catalog: Catalog, target: Target, signal: AbortSignal) {
+  const checkpoint = workSlice(signal);
   const archives = new Set(catalog.archivePaths(target).map((path) => path.toLowerCase()));
   const ids = new Map<string, Set<number>>();
   const records: SavedTrack[] = [];
   for (const row of data.tracks) {
+    const pause = checkpoint();
+    if (pause) await pause;
     const { id, source, bytes, position: offset } = row;
     const split = source.toLowerCase().indexOf('.wad.client/');
     if (split < 0) return;
@@ -70,6 +103,8 @@ function restore(data: Stored, catalog: Catalog, target: Target) {
   if (events !== undefined) {
     if (!Array.isArray(events)) return;
     for (const row of events) {
+      const pause = checkpoint();
+      if (pause) await pause;
       if (
         typeof row.name !== 'string' ||
         typeof row.category !== 'string' ||
@@ -144,7 +179,7 @@ export class ListingStore {
     try {
       const data = await expand(cached.bytes, signal);
       signal.throwIfAborted();
-      const saved = restore(data, catalog, target);
+      const saved = await restore(data, catalog, target, signal);
       if (saved) await this.storage.touchListing(key, signal);
       return saved;
     } catch {
@@ -157,15 +192,7 @@ export class ListingStore {
     if (!this.storage.writable || !records.length || typeof CompressionStream === 'undefined') return;
     try {
       signal.throwIfAborted();
-      const data: Stored = {
-        tracks: records.map(({ track, offset }) => ({ ...track, position: offset })),
-        events,
-        dialogue: [],
-      };
-      events?.forEach((row, index) => {
-        if (namingTag(row) !== row.tag) data.dialogue.push(index);
-      });
-      const blob = new Blob([JSON.stringify(data)]);
+      const blob = await encode(records, events, signal);
       if (blob.size > maxExpanded) return;
       const stream = blob.stream().pipeThrough(new CompressionStream('gzip'), { signal });
       const bytes = new Uint8Array(await new Response(stream).arrayBuffer());

@@ -50,7 +50,12 @@ export async function matchFragments(banks: Banks, items: Fragment[], packs: Map
       }
       return { track, candidates, bytes, ranges };
     });
-    for await (const group of banks.files.windows(samples, (item) => item.ranges)) {
+    // 每项只回写自身的片段标记，可按 WPK 物理位置分批，避免相邻前缀被拆散。
+    for await (const group of banks.files.windows(
+      samples,
+      (item) => item.ranges,
+      () => 0,
+    )) {
       await readInOrder(true, group, async ({ track, candidates, bytes }) => {
         banks.check();
         const result = await media.matchWem(track.id, bytes, candidates);

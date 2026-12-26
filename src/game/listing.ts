@@ -7,7 +7,8 @@ import { mediaPosition, readSavedTrack, type SavedTrack } from './snapshot';
 import type { ListingCache } from './listing-store';
 import { cacheNotice } from '../cdn/feedback';
 import { Banks, claims, kind, maxBytes, mediaPath, pathsOf, skinIds, sorted, type Group } from './banks';
-import { eventBank, relations, type Locations } from './events';
+import { eventBank, linkedBanks, relations, type Locations } from './events';
+import { workSlice } from './work-slice';
 import { groupAudio, markOrdinary } from './sharing';
 import { annotate } from './semantics';
 import { ReadCache } from '../reads';
@@ -52,7 +53,7 @@ export class Listing {
   private clips = new Map<string, Clip>();
   private banks?: Banks;
   private graphs: EventGraph[] = [];
-  private link?: () => RawEvent[];
+  private link?: (signal: AbortSignal) => Promise<RawEvent[]>;
   private readonly pending = new ReadCache<true, RawEvent[]>(0);
   private reused?: RawEvent[];
   private remember?: (rows: RawEvent[], signal: AbortSignal) => Promise<void>;
@@ -98,7 +99,10 @@ export class Listing {
           if (saved.records.length) await catalog.verify(saved.records[0].name);
           check();
           cacheNotice(check.signal, 'GAME', recent ? undefined : 'persistent');
+          const checkpoint = workSlice(check.signal);
           for (const record of saved.records) {
+            const pause = checkpoint();
+            if (pause) await pause;
             listing.add({
               track: record.track,
               verify: () => catalog.verify(record.name),
@@ -208,6 +212,7 @@ export class Listing {
       return { path, hits };
     };
     const media = [...paths.keys()].filter(mediaPath);
+    const checkpoint = workSlice(check.signal);
     for await (const { path, hits } of files.readPaths(media, 'headers', parallel, open)) {
       check();
       if (!hits.length) warnings.push('缺少文件 · ' + path);
@@ -228,6 +233,8 @@ export class Listing {
         opened.push(archive);
         if (damaged.size) warnings.push('媒体目录恢复不完整 · ' + source);
         for (const record of records) {
+          const pause = checkpoint();
+          if (pause) await pause;
           const { id, length } = record;
           const track: RawTrack = { id, source, bytes: length, type: kind(path) };
           track.position = mediaPosition(catalog.source.source_stamp, track, record.offset);
@@ -253,6 +260,8 @@ export class Listing {
     const prefetch = cached?.prefetch ?? scopes.map((scope) => scope.prefetch);
     const fragments: Fragment[] = [];
     for (const clip of this.clips.values()) {
+      const pause = checkpoint();
+      if (pause) await pause;
       const { id, source, bytes, type, issue } = clip.track;
       const places = positions.get(id)!;
       if (places.length < 2) continue;
@@ -315,11 +324,21 @@ export class Listing {
       if (rememberMap) catalog.mapListings.set(target.alias, recordsToSave, rows);
       else catalog.links.set(cacheKey, this.directory.tracks, prefetch, rows);
     };
-    this.link = () => {
-      const results = scopes.map(({ group, graph, ready, visible }) => ({
-        skins: group.skins,
-        rows: relations(group.units, graph, ready, archives, visible, !target.map && !warnings.length),
-      }));
+    this.link = async (signal) => {
+      const results = [];
+      for (const { group, graph, ready, visible, linked } of scopes) {
+        const rows = await relations(
+          group.units,
+          graph,
+          ready,
+          archives,
+          visible,
+          !target.map && !warnings.length,
+          linked,
+          signal,
+        );
+        results.push({ skins: group.skins, rows });
+      }
       const rows = ids.length > 1 ? mergeEvents(results) : results[0].rows;
       for (const row of rows) if (baseEvents.has(eventKey(row.category, row.name, row.hash))) row.base = true;
       return rows;
@@ -337,6 +356,7 @@ export class Listing {
     this.graphs.push(graph);
     const ready = new Set<string>();
     const declared = pathsOf(group.units);
+    const linked = linkedBanks(group.units);
     const prefetch: Prefetch = new Map();
     const read = async (path: string) => {
       banks.check();
@@ -371,10 +391,10 @@ export class Listing {
         const { data } = result;
         await graph.addBank(path, data);
         ready.add(path);
-        const linked = pathsOf(group.units.filter((u) => u.bankPath.includes(path)));
+        const bankPaths = linked.get(path)!;
         for (const { mediaId } of graph.prefetch(path)) {
           const refs = prefetch.get(mediaId) ?? [];
-          refs.push(linked);
+          refs.push(bankPaths);
           prefetch.set(mediaId, refs);
         }
       } catch (err) {
@@ -388,7 +408,7 @@ export class Listing {
       const matches = hits.filter((hit) => declared.has(hit.path));
       if (matches.length) visible.set(id, matches);
     }
-    return { group, graph, ready, visible, prefetch };
+    return { group, graph, ready, visible, prefetch, linked };
   }
 
   // 仅浏览声音时不提前求解事件。首次切到事件视图再补齐，并核对现有目录。
@@ -420,7 +440,7 @@ export class Listing {
     if (this.reused) return (this.directory.events = this.reused);
     return this.pending.get(true, signal, async (shared) => {
       if (this.complete) return (this.directory.events = await this.complete(shared));
-      const rows = this.link!();
+      const rows = await this.link!(shared);
       const warnings: string[] = [];
       await annotate(rows, target, catalog, warnings, shared);
       shared.throwIfAborted();

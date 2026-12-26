@@ -24,6 +24,7 @@ import { failure } from './cdn/transport';
 import { Sources } from './sources';
 import { image } from './portraits';
 import { Listing } from './game/listing';
+import { copyRows } from './game/work-slice';
 import { Selection, scopeKey } from './game/selection';
 import { download, invalid, InvalidDownload, prepare, samples, type Options } from './delivery/download';
 import { Feedback } from './delivery/feedback';
@@ -287,9 +288,16 @@ export function createBackend(resources: Resources): Backend {
           await listing.loadEvents(client, target, checkListing.signal);
           checkListing();
         }
+        const { tracks, events, ...meta } = listing.directory;
+        const result = {
+          ...structuredClone(meta),
+          tracks: await copyRows(tracks, checkListing.signal),
+          ...(events && { events: await copyRows(events, checkListing.signal) }),
+        };
+        checkListing();
         slot.listing = listing;
         session.issue(slot.key, listing);
-        return structuredClone(listing.directory);
+        return result;
       } catch (error) {
         listing.close();
         throw error;
@@ -433,7 +441,9 @@ export function createBackend(resources: Resources): Backend {
         const events = await listing.loadEvents(client, target, verify.signal);
         verify();
         const { stamp, warnings } = listing.directory;
-        return structuredClone({ stamp, events, warnings });
+        const rows = await copyRows(events, verify.signal);
+        verify();
+        return { stamp, events: rows, warnings: structuredClone(warnings) };
       },
       async parameters({ scope, stamp, items, save }, ctx) {
         ctx = observed(ctx, true);

@@ -1,3 +1,4 @@
+import { workSlice } from './work-slice';
 import {
   createEvents,
   createMedia,
@@ -62,21 +63,11 @@ export class UnverifiedAsset extends Error {}
 export async function readInOrder<T, U>(remote: boolean, items: T[], load: (item: T) => Promise<U>) {
   const pending = items.entries();
   const results: U[] = [];
-  let deadline = performance.now() + 12;
-  let pause: Promise<void> | undefined;
+  const checkpoint = remote && items.length > 6 ? workSlice() : undefined;
   const run = async () => {
     for (const [index, item] of pending) {
-      // 预取命中时，连续解析大量 BIN 可能占用整个主线程。所有读者共用一次让步。
-      if (remote && items.length > 6 && performance.now() >= deadline) {
-        const resume = () => {
-          deadline = performance.now() + 12;
-          pause = undefined;
-        };
-        pause ??= (globalThis.scheduler?.yield?.() ?? new Promise<void>((resolve) => setTimeout(resolve, 0))).then(
-          resume,
-        );
-        await pause;
-      }
+      const pause = checkpoint?.();
+      if (pause) await pause;
       results[index] = await load(item);
     }
   };
@@ -175,8 +166,8 @@ export class Archives {
     return [{ input: hit.file.input, offset, length, decoded: mode === 'entries' ? size : 0 }];
   }
 
-  windows<T>(items: T[], locate: (item: T) => WindowRange[]) {
-    return readWindows(items, locate, this.signal);
+  windows<T>(items: T[], locate: (item: T) => WindowRange[], rank?: (item: T) => number) {
+    return readWindows(items, locate, this.signal, rank);
   }
 
   // 只并行获取独立的输入。返回后按声明顺序登记位置、警告和事件图。
@@ -188,6 +179,18 @@ export class Archives {
   ) {
     if (!parallel) {
       for (const path of paths) yield await load(path);
+      return;
+    }
+    if (mode === 'headers') {
+      // 后续先取 BNK 样本再核对 WPK。把 BNK 放到最后打开，尽量让样本所在的首片留在清单缓存。
+      // 媒体窗口本来就由 Banks 保留到目录关闭。只调整打开顺序，登记和警告仍按 BIN 声明顺序交付。
+      const results = new Map<string, T>();
+      const rank = (path: string) => Number(/\.bnk$/i.test(path));
+      for await (const batch of this.windows(paths, (path) => this.hint(path, mode), rank)) {
+        const opened = await readInOrder(true, batch, load);
+        batch.forEach((path, i) => results.set(path, opened[i]));
+      }
+      for (const path of paths) yield results.get(path)!;
       return;
     }
     for await (const batch of this.windows(paths, (path) => this.hint(path, mode))) {

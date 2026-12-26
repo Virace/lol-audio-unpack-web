@@ -21,7 +21,7 @@ async function folder(root: FileSystemDirectoryHandle, path: string) {
 }
 
 export type Span = { offset: bigint; length: bigint };
-export type ChunkCost = { request: number; id: bigint; size: number };
+export type ChunkCost = { request: number; id: bigint; size: number; bundle: bigint; offset: bigint };
 
 export type GameSource = Pick<RangeSource, 'size'> & {
   readAt(offset: bigint, length: number, signal?: AbortSignal): Promise<Uint8Array> | Uint8Array;

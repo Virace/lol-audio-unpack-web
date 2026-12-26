@@ -196,6 +196,8 @@ function plan({ path, ranges }: Prefetch): ChunkCost[] {
       request,
       id: chunk.id,
       size: Number(chunk.size),
+      bundle: chunk.bundleId,
+      offset: chunk.offset,
     }));
   } finally {
     file.close();

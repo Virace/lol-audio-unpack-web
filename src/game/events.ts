@@ -1,3 +1,4 @@
+import { workSlice } from './work-slice';
 import type { BankUnit, EventGraph, MediaArchive } from 'league-tools-web';
 import type { RawEvent, RawTrack } from '../../contract/v1';
 
@@ -38,15 +39,8 @@ function splitBanks(
   return pairs;
 }
 
-export function relations(
-  units: BankUnit[],
-  graph: EventGraph,
-  loaded: Set<string>,
-  archives: Map<string, MediaArchive[]>,
-  locations: Locations,
-  supplement: boolean,
-) {
-  const pairs = splitBanks(units, graph, archives, loaded);
+// 预加载判定和事件求解共用声明关系，避免为每份事件库重新扫描全部 BIN 单元。
+export function linkedBanks(units: BankUnit[]) {
   const linked = new Map<string, Set<string>>();
   for (const { bankPath } of units) {
     for (const bank of bankPath.filter((p) => eventBank.test(p))) {
@@ -55,11 +49,29 @@ export function relations(
       linked.set(bank, paths);
     }
   }
+  return linked;
+}
+
+export async function relations(
+  units: BankUnit[],
+  graph: EventGraph,
+  loaded: Set<string>,
+  archives: Map<string, MediaArchive[]>,
+  locations: Locations,
+  supplement: boolean,
+  linked: ReturnType<typeof linkedBanks>,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const checkpoint = workSlice(signal);
+  const pairs = splitBanks(units, graph, archives, loaded);
   const rows: RawEvent[] = [];
   const seen = new Set<string>();
   for (const { category, bankPath, events } of units) {
     const banks = bankPath.filter((p) => eventBank.test(p));
     for (const { name, hash } of events) {
+      const pause = checkpoint();
+      if (pause) await pause;
       const key = JSON.stringify([category, bankPath, name, hash]);
       if (seen.has(key)) continue;
       seen.add(key);

@@ -2,6 +2,7 @@ import { createCore, type Analysis, type Candidate, type Scope } from 'lol-audio
 import coreUrl from 'lol-audio-event-semantics-web/core.wasm?url';
 import type { RawEvent, Subject } from '../../contract/v1';
 import type { Catalog, Target } from './catalog';
+import { workSlice } from './work-slice';
 
 type Core = Awaited<ReturnType<typeof createCore>>;
 let loading: Promise<Core> | undefined;
@@ -64,14 +65,23 @@ export async function annotate(
   const alias = target.prime?.alias ?? target.alias;
   const scope: Scope = target.map ? { kind: 'map' } : { kind: 'champion', alias };
   let core: Core;
-  let hints: Analysis[];
+  const hints: Analysis[] = [];
+  const checkpoint = workSlice(signal);
   try {
     core = await (loading ??= loadCore().catch((error) => {
       loading = undefined;
       throw error;
     }));
-    hints = core.parseMany(rows.map(({ name, category }) => ({ raw_event_name: name, category, scope })));
+    for (let i = 0; i < rows.length; i += 512) {
+      const pause = checkpoint();
+      if (pause) await pause;
+      const batch = rows
+        .slice(i, i + 512)
+        .map(({ name, category }) => ({ raw_event_name: name, category, scope }));
+      hints.push(...core.parseMany(batch));
+    }
   } catch {
+    signal?.throwIfAborted();
     fallback(rows, alias);
     warnings.push('事件语义不可用，已保留原名、基本技能和音乐标记。');
     return;
