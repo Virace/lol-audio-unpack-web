@@ -12,6 +12,7 @@ import type { ListingStore } from './listing-store';
 import type { BankUnit } from 'league-tools-web';
 
 const assetsRoot = 'plugins/rcp-be-lol-game-data/global/';
+const classicAlias = /^jade_[a-z0-9]+$/i;
 export type Target = { alias: string; id?: number; map?: boolean; prime?: { alias: string; id: number } };
 
 export class Catalog {
@@ -24,6 +25,7 @@ export class Catalog {
   readonly mapListings = new MapCache();
   private targets = new Map<string, Target>();
   private heroes = new Map<string, Entry>();
+  private classicLabel = '';
   private names?: Names;
   private closed = false;
   private readonly lifetime = new AbortController();
@@ -97,6 +99,7 @@ export class Catalog {
     check?: () => void,
     signal?: AbortSignal,
   ) {
+    this.classicLabel = classic;
     const builds = await this.files.versions();
     const locales = this.files.locales();
     if (preferred && !locales.includes(preferred)) throw new Error('客户端未安装指定的音频语言。');
@@ -129,20 +132,12 @@ export class Catalog {
       if (!this.files.remote) {
         for (const hero of this.names.source.heroes.values()) {
           const { id, alias } = hero;
-          if (id <= 0 || !/^jade_[a-z0-9]+$/i.test(alias) || !this.heroes.size) continue;
+          if (id <= 0 || !classicAlias.test(alias) || !this.heroes.size) continue;
           check?.();
           const prime = await this.names.prime(hero, signal).catch(optional);
           if (!prime || this.heroes.get(prime.alias)?.number !== prime.id) continue;
           if (this.targets.has(alias)) throw new Error('重复的英雄标识 · ' + alias);
-          this.targets.set(alias, { id, alias, prime: { alias: prime.alias, id: prime.id } });
-          const entry = this.names.champion(hero);
-          entries.push({
-            ...entry,
-            name: entry.name + ' · 经典',
-            special: classic,
-            prime_id: prime.id,
-            prime_alias: prime.alias,
-          });
+          this.addClassic(entries, this.names.champion(hero), prime);
         }
       }
     } else {
@@ -221,6 +216,42 @@ export class Catalog {
     )
       throw new Error('来源或查询范围无效，请重新选择。');
     return target;
+  }
+
+  private addClassic(entries: Entry[], entry: Entry, prime: { alias: string; id: number }) {
+    const { alias, id } = prime;
+    const target = { alias: entry.id, id: entry.number, prime: { alias, id } };
+    this.targets.set(entry.id, target);
+    entries.push({
+      ...entry,
+      name: entry.name + ' · 经典',
+      special: this.classicLabel,
+      prime_id: id,
+      prime_alias: alias,
+    });
+    return target;
+  }
+
+  async variant(scope: TrackScope & { classic: string }, signal: AbortSignal) {
+    const ordinary = this.target(scope);
+    const alias = scope.classic;
+    const target = this.targets.get(alias);
+    if (target?.prime && target.prime.alias === ordinary.alias && target.prime.id === ordinary.id)
+      return target;
+    // CDN 只核对调用方明确指定的两侧。摘要只能定位详情，不能用别名或译名推定归属。
+    if (!target && this.remote && this.names && this.heroes.has(ordinary.alias) && classicAlias.test(alias)) {
+      const candidates = [...this.names.source.heroes.values()].filter((h) => h.id > 0 && h.alias === alias);
+      if (candidates.length === 1) {
+        const hero = candidates[0];
+        const prime = await this.names.prime(hero, signal).catch(optional);
+        signal.throwIfAborted();
+        this.validate(scope);
+        // 交付命名也需要已核实条目。只扩充本次来源的内部目录，打开时返回的名单快照保持不变。
+        if (prime && prime.alias === ordinary.alias && prime.id === ordinary.id)
+          return this.targets.get(alias) ?? this.addClassic(this.source.entries, this.names.champion(hero), prime);
+      }
+    }
+    throw new Error('无法核实两种模式的英雄关联。');
   }
 
   private numbers(target: Target, signal?: AbortSignal) {
