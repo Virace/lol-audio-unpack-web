@@ -158,14 +158,21 @@ export class Catalog {
     for (const file of this.files.list(maps)) {
       const match = /^(Common|Map(\d+))\.wad\.client$/i.exec(file);
       if (!match) continue;
-      if (this.files.remote && !this.files.has(maps + '/' + match[1] + '.' + locale + '.wad.client')) continue;
+      const voice = maps + '/' + match[1] + '.' + locale + '.wad.client';
+      if (this.files.remote && !this.files.has(voice)) continue;
       const id = Number(match[2] || 0);
       const key = 'map:' + id;
       if (this.targets.has(key)) throw new Error('重复的地图标识 · ' + key);
       this.targets.set(key, { alias: match[1], id, map: true });
-      entries.push(
-        this.names?.map(id) ?? { group: 'map', id: key, number: id, name: id ? '地图 ' + id : '公共资源' },
-      );
+      const entry: Entry = this.names?.map(id) ?? {
+        group: 'map',
+        id: key,
+        number: id,
+        name: id ? '地图 ' + id : '公共资源',
+      };
+      const bytes = id > 0 ? this.files.mapWadBytes?.(maps + '/' + file, voice) : undefined;
+      if (bytes !== undefined) entry.wad_bytes = bytes;
+      entries.push(entry);
     }
     if (!entries.length) throw new Error('未找到可核实的英雄或地图资源包。');
     this.source = {

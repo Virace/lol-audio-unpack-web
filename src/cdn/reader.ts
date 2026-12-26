@@ -205,6 +205,11 @@ export class ManifestFiles extends GameFiles<{ reader: Reader; name: string; siz
     return { ...this.game.index.builds };
   }
 
+  mapWadBytes(base: string, voice: string) {
+    const bytes = Number(this.lookup(base).file.size + this.lookup(voice).file.size);
+    return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
+  }
+
   async open(path: string) {
     if (this.closed) throw failure('expired');
     const item = this.lookup(path);

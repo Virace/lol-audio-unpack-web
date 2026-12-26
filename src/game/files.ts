@@ -38,6 +38,7 @@ export abstract class GameFiles<T = unknown> {
 
   abstract open(path: string): Promise<{ path: string; file: GameSource }>;
   abstract versions(): Promise<Record<string, string>>;
+  mapWadBytes?(base: string, voice: string): number | undefined;
 
   protected register(path: string, file: T) {
     const key = path.toLowerCase();

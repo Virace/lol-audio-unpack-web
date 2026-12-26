@@ -19,6 +19,8 @@ export type Entry = {
   localized?: Localized;
   /** 游戏里的数字 ID，与内部别名及显示名分开。 */
   number?: number;
+  /** Riot CDN 地图自身的基础 WAD 与当前配音 WAD 的文件字节之和。排除 Common，未知时省略。 */
+  wad_bytes?: number;
   title?: string;
   /** 双语界面的可选正式名。英雄和地图共用，增加界面语言前改用按语言请求。 */
   name_en?: string;
