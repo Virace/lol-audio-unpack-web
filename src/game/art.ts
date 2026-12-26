@@ -132,15 +132,15 @@ async function heroArt(catalog: Catalog, target: Target, number: number, signal:
   if (!data) return;
   const skin = data.skins.get(number);
   if (!skin) return;
-  const { row, parent } = skin;
+  const { row, kind } = skin;
   if (art === undefined) {
-    if (parent !== undefined) return;
+    if (kind === 'chroma') return;
     return (
       (await readImage(catalog, row.uncenteredSplashPath, 'jpg', signal)) ??
       readImage(catalog, row.splashPath, 'jpg', signal)
     );
   }
-  if (parent === undefined) return readImage(catalog, row[fields[art]], 'either', signal, true);
+  if (kind !== 'chroma') return readImage(catalog, row[fields[art]], 'either', signal, true);
   if (!reference(row.chromaPath)) return;
   const image = await readImage(catalog, row.chromaPath, 'either', signal, true);
   // 只有经典炫彩明确声明的文件缺失，且英雄和炫彩都核实为同款时，才读普通炫彩。
@@ -156,7 +156,7 @@ async function heroArt(catalog: Catalog, target: Target, number: number, signal:
     return;
   const linked = ordinary.skins.get(row.relatedPrimeItemId % 1000);
   if (
-    linked?.parent === undefined ||
+    linked?.kind !== 'chroma' ||
     linked.row.id !== row.relatedPrimeItemId ||
     linked.row.contentId !== row.relatedPrimeContentId
   )

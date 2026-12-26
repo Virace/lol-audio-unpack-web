@@ -124,6 +124,9 @@ async function independent(index: AudioIndex, skins: Skin[], declared: Map<numbe
     if (match) {
       owner = Number(match[1]);
       if (!numbers.includes(owner)) continue;
+      // 共享容器有时以阶段编号命名。主款也声明该路径时，不能算作阶段独有。
+      const parent = skins.find((skin) => skin.skin === owner)?.parent;
+      if (parent != null && numbers.includes(parent % 1000)) owner = parent % 1000;
     } else if (numbers.length > 1) {
       const roots = skins.filter((s) => depth(s) === 1 && numbers.includes(s.skin));
       if (roots.length !== 1) {
@@ -164,7 +167,7 @@ function sharing(
     const a = declared.get(skin),
       b = declared.get(parent);
     if (!a?.banks.size || !b) continue;
-    // 主款与原皮须完全相同，炫彩还允许只引用主款的部分声明。
+    // 主款与原皮须完全相同，炫彩和阶段还允许只引用主款的部分声明。
     const same = parent ? subset : equal;
     if (independent[skin]?.length === 0 && same(a.banks, b.banks) && same(a.events, b.events)) {
       shared[skin] = parent;
