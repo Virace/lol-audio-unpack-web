@@ -12,6 +12,7 @@ const budget = {
   version: { size: 256 * 1024, count: 32, item: 64 * 1024 },
   wad: { size: 24 * 1024 ** 2, count: 64, item: 8 * 1024 ** 2 },
   metadata: { size: 8 * 1024 ** 2, count: 96, item: 2 * 1024 ** 2 },
+  listing: { size: 64 * 1024 ** 2, count: 512, item: 8 * 1024 ** 2 },
 };
 type Kind = keyof typeof budget;
 type Derived = Exclude<Kind, 'manifest' | 'portrait'>;
@@ -42,7 +43,7 @@ function derivedDigest(kind: Derived, key: string, bytes: Uint8Array) {
 
 function connect() {
   return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('lau-cdn-resources', 2);
+    const request = indexedDB.open('lau-cdn-resources', 3);
     let expired = false;
     const failed = () => {
       expired = true;
@@ -54,7 +55,9 @@ function connect() {
     request.onupgradeneeded = ({ oldVersion }) => {
       if (oldVersion < 1)
         for (const name of ['manifest', 'portrait', 'usage']) request.result.createObjectStore(name);
-      for (const name of ['version', 'wad', 'metadata']) request.result.createObjectStore(name);
+      if (oldVersion < 2)
+        for (const name of ['version', 'wad', 'metadata']) request.result.createObjectStore(name);
+      request.result.createObjectStore('listing');
     };
     request.onsuccess = () => {
       clearTimeout(timer);
@@ -196,6 +199,25 @@ export class ResourceStore {
     const hash = await derivedDigest(kind, key, content);
     await this.save(kind, role, signal, [{ key, size, content: content.buffer, digest: hash }]);
     return this.writable;
+  }
+
+  // 命中后只调整淘汰顺序，不重写大目录，也不延长原始有效期。
+  async touchListing(identifier: string, signal: AbortSignal) {
+    const key = this.key('GAME', identifier);
+    await this.use(signal, 'GAME', (db) =>
+      transaction<void>(db, ['usage'], 'readwrite', signal, (tx) => {
+        const usage = tx.objectStore('usage');
+        const request = usage.get('listing');
+        request.onsuccess = () => {
+          const items: Meta[] = request.result;
+          if (!Array.isArray(items)) return;
+          const index = items.findIndex((item) => item?.key === key);
+          if (index <= 0) return;
+          items.unshift(...items.splice(index, 1));
+          usage.put(items, 'listing');
+        };
+      }),
+    );
   }
 
   async put(

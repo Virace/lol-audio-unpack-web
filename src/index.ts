@@ -47,7 +47,7 @@ export function createBackend(resources: Resources): Backend {
   const session = new Selection();
   const parameters = new WeakMap<RawTrack, AudioInfo>();
   const sharing = new ReadCache<Target, FamilySide>(4);
-  const sources = new Sources(bundle.labels.classic_rift.zh, reset);
+  const sources = new Sources(bundle.labels.classic_rift.zh, bundle.revision, reset);
   let closed = false;
   let current: PreviewSession | undefined;
   // 普通、经典和两组大厅可以并行打开。离开英雄时释放已打开的容器，保留会话选择。
@@ -275,7 +275,12 @@ export function createBackend(resources: Resources): Backend {
       }
       if (!scope.lobby) replaceMedia(scope);
       const { slot, verify: checkListing } = reserve(target, scope, ctx, key);
-      const listing = await Listing.open(client, target, scope, checkListing);
+      const listing = await Listing.open(
+        client,
+        target,
+        { ...scope, with_events: !!scope.with_events },
+        checkListing,
+      );
       try {
         checkListing();
         if (scope.with_events) {

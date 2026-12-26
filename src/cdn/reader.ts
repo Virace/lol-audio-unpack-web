@@ -3,7 +3,7 @@ import type { Command, Index, Open, Prefetch, Read, Reply } from './reader-worke
 import { failure, type Role } from './transport';
 import { smallPortrait } from './storage';
 import { listener, stoppedBy, WorkerReads, type Sample } from './feedback';
-import { GameFiles, plugin } from '../game/files';
+import { GameFiles, plugin, type ChunkCost } from '../game/files';
 import { batchOf } from '../reads';
 
 type Pending = (reply?: Reply) => void;
@@ -62,6 +62,10 @@ export class Reader {
     }
   }
 
+  plan(plan: Prefetch, signal: AbortSignal) {
+    return this.call<ChunkCost[]>({ id: ++this.next, plan }, signal);
+  }
+
   prefetch(read: Prefetch, signal: AbortSignal) {
     return this.call<void>({ id: ++this.next, read }, signal);
   }
@@ -70,7 +74,7 @@ export class Reader {
     if (!this.closed) this.worker.postMessage({ id: ++this.next, finish: batch } satisfies Command);
   }
 
-  private call<T extends Index | Uint8Array | void>(
+  private call<T extends Index | Uint8Array | ChunkCost[] | void>(
     command: Command,
     signal?: AbortSignal,
     transfer: Transferable[] = [],
@@ -105,7 +109,7 @@ export class Reader {
           reads?.synced(until);
         }
       };
-      const reads = listener(signal)?.notify ? new WorkerReads(signal, sync) : undefined;
+      const reads = !('plan' in command) && listener(signal)?.notify ? new WorkerReads(signal, sync) : undefined;
       command.observe = !!reads;
       const cancel = () => {
         if (cancelled) return;
@@ -211,6 +215,7 @@ export class ManifestFiles extends GameFiles<{ reader: Reader; name: string; siz
         size,
         readAt: (offset: bigint, length: number, signal?: AbortSignal) =>
           reader.read({ path: name, offset, length }, signal),
+        plan: (ranges: Prefetch['ranges'], signal: AbortSignal) => reader.plan({ path: name, ranges }, signal),
         prefetch: (ranges: Prefetch['ranges'], signal: AbortSignal) =>
           reader.prefetch({ path: name, ranges }, signal),
       },

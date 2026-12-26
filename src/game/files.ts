@@ -20,9 +20,13 @@ async function folder(root: FileSystemDirectoryHandle, path: string) {
   }
 }
 
+export type Span = { offset: bigint; length: bigint };
+export type ChunkCost = { request: number; id: bigint; size: number };
+
 export type GameSource = Pick<RangeSource, 'size'> & {
   readAt(offset: bigint, length: number, signal?: AbortSignal): Promise<Uint8Array> | Uint8Array;
-  prefetch?(ranges: { offset: bigint; length: bigint }[], signal: AbortSignal): Promise<void>;
+  plan?(ranges: Span[], signal: AbortSignal): Promise<ChunkCost[]>;
+  prefetch?(ranges: Span[], signal: AbortSignal): Promise<void>;
 };
 
 /** 目录和清单共用逻辑路径与配音判定，实际读取始终回到当前来源。 */

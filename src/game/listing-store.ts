@@ -1,0 +1,178 @@
+import type { RawEvent, RawTrack } from '../../contract/v1';
+import type { ResourceStore } from '../cdn/storage';
+import { cacheNotice } from '../cdn/feedback';
+import { kind, maxBytes, mediaPath } from './banks';
+import type { Catalog, Target } from './catalog';
+import { champs } from './files';
+import { namingTag, restoreDialogue } from './semantics';
+import { mediaPosition, type SavedTrack } from './snapshot';
+
+// 目录结构、解析或事件规则变化时升级。业务资料另用宿主提供的修订号隔离。
+const revision = 1;
+const maxExpanded = 48 * 1024 ** 2;
+type Stored = {
+  tracks: (Omit<RawTrack, 'position'> & { position: number })[];
+  events?: RawEvent[];
+  dialogue: number[];
+};
+
+export type ListingCache = ReturnType<ListingStore['forScope']>;
+
+async function expand(bytes: Uint8Array<ArrayBuffer>, signal: AbortSignal) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'), { signal });
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let text = '',
+    size = 0;
+  for await (const part of stream) {
+    size += part.length;
+    if (size > maxExpanded) throw new Error('目录缓存超出范围。');
+    text += decoder.decode(part, { stream: true });
+  }
+  return JSON.parse(text + decoder.decode()) as Stored;
+}
+
+function restore(data: Stored, catalog: Catalog, target: Target) {
+  const archives = new Set(catalog.archivePaths(target).map((path) => path.toLowerCase()));
+  const ids = new Map<string, Set<number>>();
+  const records: SavedTrack[] = [];
+  for (const row of data.tracks) {
+    const { id, source, bytes, position: offset } = row;
+    const split = source.toLowerCase().indexOf('.wad.client/');
+    if (split < 0) return;
+    const end = split + '.wad.client'.length;
+    const name = source.slice(0, end);
+    const path = source.slice(end + 1);
+    const known = ids.get(source) ?? new Set<number>();
+    if (
+      !archives.has(name.toLowerCase()) ||
+      !mediaPath(path) ||
+      row.type !== kind(path) ||
+      row.issue ||
+      row.lobby ||
+      !Number.isSafeInteger(id) ||
+      id < 0 ||
+      id > 0xffffffff ||
+      !Number.isSafeInteger(bytes) ||
+      bytes <= 0 ||
+      bytes > maxBytes ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      known.has(id)
+    )
+      return;
+    known.add(id);
+    ids.set(source, known);
+    const track = { ...row, position: mediaPosition(catalog.source.source_stamp, row, offset) };
+    records.push({ track, name, path, offset });
+  }
+  if (!records.length) return;
+  const { events } = data;
+  if (events !== undefined) {
+    if (!Array.isArray(events)) return;
+    for (const row of events) {
+      if (
+        typeof row.name !== 'string' ||
+        typeof row.category !== 'string' ||
+        typeof row.tag !== 'string' ||
+        !Array.isArray(row.targets) ||
+        row.targets.some(([id, source]) => !ids.get(source)?.has(id))
+      )
+        return;
+    }
+    for (const index of data.dialogue) restoreDialogue(events[index]);
+  }
+  return { records, events };
+}
+
+/** 仅由已核实的默认 CDN 清单创建，缓存中不写入来源引用、会话凭据或音频。 */
+export class ListingStore {
+  constructor(
+    private storage: ResourceStore,
+    private game: string,
+    private lcu: string | undefined,
+    private resources: string,
+  ) {}
+
+  // 单 GAME 模式下，工作台会在请求目录前先查询皮肤。命中时不用重扫英雄 WAD。
+  async skins(catalog: Catalog, target: Target, signal: AbortSignal, scan: () => Promise<number[]>) {
+    const key = this.key(catalog, target, [], 'skins');
+    const saved = await this.storage.get('metadata', 'GAME', key, signal);
+    if (saved && saved.bytes.length <= 2000 && saved.bytes.length % 2 === 0) {
+      const ids = Array.from(new Uint16Array(saved.bytes.buffer, saved.bytes.byteOffset, saved.bytes.length / 2));
+      if (ids[0] === 0 && ids.every((id, i) => id <= 999 && (!i || id > ids[i - 1]))) {
+        await catalog.verify(champs + '/' + target.alias + '.wad.client');
+        signal.throwIfAborted();
+        cacheNotice(signal, 'GAME', 'persistent');
+        return ids;
+      }
+    }
+    const ids = await scan();
+    await this.storage.putDerived('metadata', 'GAME', key, signal, [new Uint8Array(Uint16Array.from(ids).buffer)]);
+    return ids;
+  }
+
+  private key(catalog: Catalog, target: Target, ids: number[], category?: string) {
+    const { locale, metadata_locale } = catalog.source;
+    return JSON.stringify([
+      revision,
+      this.resources,
+      this.game,
+      this.lcu,
+      locale,
+      metadata_locale,
+      target.map ? 'map' : 'champion',
+      target.alias,
+      target.id,
+      target.prime?.alias,
+      ids,
+      category,
+    ]);
+  }
+
+  forScope(catalog: Catalog, target: Target, ids: number[], category?: string) {
+    const key = this.key(catalog, target, ids, category);
+    return {
+      get: (signal: AbortSignal) => this.get(key, catalog, target, signal),
+      put: (records: SavedTrack[], events: RawEvent[] | undefined, signal: AbortSignal) =>
+        this.put(key, records, events, signal),
+    };
+  }
+
+  private async get(key: string, catalog: Catalog, target: Target, signal: AbortSignal) {
+    const cached = await this.storage.get('listing', 'GAME', key, signal);
+    if (!cached) return;
+    try {
+      const data = await expand(cached.bytes, signal);
+      signal.throwIfAborted();
+      const saved = restore(data, catalog, target);
+      if (saved) await this.storage.touchListing(key, signal);
+      return saved;
+    } catch {
+      // 单项损坏或浏览器不支持解压时，仅重建当前查询。
+      signal.throwIfAborted();
+    }
+  }
+
+  private async put(key: string, records: SavedTrack[], events: RawEvent[] | undefined, signal: AbortSignal) {
+    if (!this.storage.writable || !records.length || typeof CompressionStream === 'undefined') return;
+    try {
+      signal.throwIfAborted();
+      const data: Stored = {
+        tracks: records.map(({ track, offset }) => ({ ...track, position: offset })),
+        events,
+        dialogue: [],
+      };
+      events?.forEach((row, index) => {
+        if (namingTag(row) !== row.tag) data.dialogue.push(index);
+      });
+      const blob = new Blob([JSON.stringify(data)]);
+      if (blob.size > maxExpanded) return;
+      const stream = blob.stream().pipeThrough(new CompressionStream('gzip'), { signal });
+      const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+      await this.storage.putDerived('listing', 'GAME', key, signal, [bytes]);
+    } catch {
+      // 存储失败仍交付本次完整结果，取消则不能继续签发目录。
+      signal.throwIfAborted();
+    }
+  }
+}

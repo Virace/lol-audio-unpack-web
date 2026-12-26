@@ -36,6 +36,7 @@ export function binPath(target: Target, skin: number) {
 // 一个查询持有一组物理包。经典和普通模式可共用 WAD，但各自读取本名对应的 BIN。
 export class Banks {
   private opened = new Map<string, Part>();
+  private opening = new Map<string, Promise<Part>>();
   private voicePaths = new Map<string, string>();
   private closed = false;
   constructor(
@@ -130,6 +131,19 @@ export class Banks {
     const key = hit.name + '/' + hit.entry.pathHash;
     const found = this.opened.get(key);
     if (found) return found;
+    // 大小写不同的声明可能命中同一个 WAD 条目，不能并行创建两份媒体窗口。
+    const pending = this.opening.get(key);
+    if (pending) return pending;
+    const loading = this.openPart(hit, key);
+    this.opening.set(key, loading);
+    try {
+      return await loading;
+    } finally {
+      this.opening.delete(key);
+    }
+  }
+
+  private async openPart(hit: Origin, key: string) {
     const input = await this.files.window(hit);
     const { media } = this.catalog.tools;
     let archive: MediaArchive | undefined;

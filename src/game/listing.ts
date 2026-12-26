@@ -1,7 +1,11 @@
 import type { EventGraph, MediaArchive } from 'league-tools-web';
 import type { Directory, Position, RawEvent, RawTrack, TrackScope } from '../../contract/v1';
 import type { Catalog, Target } from './catalog';
-import type { Check } from './archives';
+import { guard, type Check, type Origin } from './archives';
+import { matchFragments, type Fragment } from './fragments';
+import { mediaPosition, readSavedTrack, type SavedTrack } from './snapshot';
+import type { ListingCache } from './listing-store';
+import { cacheNotice } from '../cdn/feedback';
 import { Banks, claims, kind, maxBytes, mediaPath, pathsOf, skinIds, sorted, type Group } from './banks';
 import { eventBank, relations, type Locations } from './events';
 import { groupAudio, markOrdinary } from './sharing';
@@ -10,6 +14,7 @@ import { ReadCache } from '../reads';
 import type { Prefetch } from './event-cache';
 
 type Clip = { track: RawTrack; verify: () => Promise<void>; read: (signal?: AbortSignal) => Promise<Uint8Array> };
+type BrowseScope = TrackScope & { with_events?: boolean };
 const key = (id: number, source: string) => JSON.stringify([id, source]);
 const eventKey = (category: string, name: string, hash?: number) => JSON.stringify([category, name, hash]);
 
@@ -50,7 +55,8 @@ export class Listing {
   private link?: () => RawEvent[];
   private readonly pending = new ReadCache<true, RawEvent[]>(0);
   private reused?: RawEvent[];
-  private remember?: (rows: RawEvent[]) => void;
+  private remember?: (rows: RawEvent[], signal: AbortSignal) => Promise<void>;
+  private complete?: (signal: AbortSignal) => Promise<RawEvent[]>;
   private byPosition?: Map<string, RawEvent[]>;
   readonly directory: Directory = { stamp: crypto.randomUUID(), tracks: [], warnings: [] };
 
@@ -64,7 +70,7 @@ export class Listing {
   static async open(
     catalog: Catalog,
     target: Target,
-    scope: TrackScope,
+    scope: BrowseScope,
     check: Check,
     mode: 'browse' | 'joint' | 'partial' = 'browse',
   ) {
@@ -82,8 +88,30 @@ export class Listing {
           if (!ids.every((n) => skins.some((s) => s.skin === n))) throw new Error('该皮肤不在当前客户端中。');
         }
         check();
-        listing.banks = new Banks(catalog, await catalog.archives(target, check.signal), check);
-        await listing.browse(listing.banks, target, ids, scope.category, mode !== 'browse');
+        const browsing = mode === 'browse' && catalog.remote;
+        const memory = browsing && target.map && !scope.category ? catalog.mapListings : undefined;
+        const storage = browsing ? catalog.listings?.forScope(catalog, target, ids, scope.category) : undefined;
+        const recent = memory?.get(target.alias);
+        const saved = recent ?? (await storage?.get(check.signal));
+        check();
+        if (saved && (saved.events || scope.with_events === false)) {
+          if (saved.records.length) await catalog.verify(saved.records[0].name);
+          check();
+          cacheNotice(check.signal, 'GAME', recent ? undefined : 'persistent');
+          for (const record of saved.records) {
+            listing.add({
+              track: record.track,
+              verify: () => catalog.verify(record.name),
+              read: (signal) => readSavedTrack(catalog, record, signal),
+            });
+          }
+          listing.reused = saved.events;
+          if (!recent && saved.events) memory?.set(target.alias, saved.records, saved.events);
+          if (!saved.events) listing.complete = (signal) => listing.completeEvents(catalog, target, scope, signal);
+        } else {
+          listing.banks = new Banks(catalog, await catalog.archives(target, check.signal), check);
+          await listing.browse(listing.banks, target, ids, scope, mode !== 'browse', storage);
+        }
       }
       check();
       return listing;
@@ -116,7 +144,15 @@ export class Listing {
     return true;
   }
 
-  private async browse(banks: Banks, target: Target, ids: number[], category: string | undefined, joint: boolean) {
+  private async browse(
+    banks: Banks,
+    target: Target,
+    ids: number[],
+    scope: BrowseScope,
+    joint: boolean,
+    storage?: ListingCache,
+  ) {
+    const { category } = scope;
     const { catalog, files, check } = banks;
     const groups = await banks.groups(target, ids, category);
     const paths = claims(groups);
@@ -143,45 +179,63 @@ export class Listing {
         ? JSON.stringify([target.alias, ids[0], category, joint && !!ids[0]])
         : '';
     const reusable = catalog.links.has(cacheKey);
-    try {
-      await files.prefetch(
-        [...paths.keys()].filter((path) => mediaPath(path) || (!reusable && eventBank.test(path))),
-        'headers',
-      );
-    } catch (error) {
-      check();
-      // 预取合并了多份容器。逐条读取时再定位依赖，Worker 不再重取本批已失败的分片。
-      if (!this.failed || !unavailable(error)) throw error;
+    const parallel = !!target.map && files.remote && !this.failed;
+    const rememberMap = parallel && !joint && !category;
+    const recordsToSave: SavedTrack[] = [];
+    if (!parallel) {
+      try {
+        await files.prefetch(
+          [...paths.keys()].filter((path) => mediaPath(path) || (!reusable && eventBank.test(path))),
+          'headers',
+        );
+      } catch (error) {
+        check();
+        // 预取合并了多份容器。逐条读取时再定位依赖，Worker 不再重取本批已失败的分片。
+        if (!this.failed || !unavailable(error)) throw error;
+      }
     }
-    for (const [path, numbers] of paths) {
+    const packs = new Map<MediaArchive, Origin>();
+    const open = async (path: string) => {
       check();
-      if (!mediaPath(path)) continue;
-      const hits = files.find(path);
+      const hits = [];
+      for (const hit of files.find(path)) {
+        try {
+          hits.push({ hit, part: await banks.open(hit) });
+        } catch (error) {
+          hits.push({ hit, error });
+        }
+      }
+      return { path, hits };
+    };
+    const media = [...paths.keys()].filter(mediaPath);
+    for await (const { path, hits } of files.readPaths(media, 'headers', parallel, open)) {
+      check();
       if (!hits.length) warnings.push('缺少文件 · ' + path);
       const opened: MediaArchive[] = [];
       archives.set(path, opened);
-      for (const hit of hits) {
+      for (const result of hits) {
+        const { hit } = result;
         const source = hit.name + '/' + path;
-        let part;
-        try {
-          part = await banks.open(hit);
-        } catch (err) {
+        if ('error' in result) {
+          const err = result.error;
           if (this.isolate(banks, groups, path, err)) continue;
           checkRead(check, err);
           warnings.push(source + ' · ' + (err as Error).message);
           continue;
         }
-        const { archive, records, damaged } = part;
+        const { archive, records, damaged } = result.part;
+        if (parallel && /\.wpk$/i.test(path)) packs.set(archive, hit);
         opened.push(archive);
         if (damaged.size) warnings.push('媒体目录恢复不完整 · ' + source);
         for (const record of records) {
           const { id, length } = record;
           const track: RawTrack = { id, source, bytes: length, type: kind(path) };
-          track.position = JSON.stringify([catalog.source.source_stamp, source, id, record.offset, length]);
-          if (ids.length > 1) track.skins = sorted(numbers);
+          track.position = mediaPosition(catalog.source.source_stamp, track, record.offset);
+          if (ids.length > 1) track.skins = sorted(paths.get(path)!);
           if (basePaths.has(path.toLowerCase())) track.base = true;
           if (damaged.has(record.offset)) track.issue = '该媒体位置恢复不完整。';
           this.add({ track, verify: () => catalog.verify(hit.name), read: () => archive.readWem(record) });
+          if (rememberMap || storage) recordsToSave.push({ track, name: hit.name, path, offset: record.offset });
           const places = positions.get(id) ?? [];
           places.push({ track, path, archive });
           positions.set(id, places);
@@ -194,8 +248,10 @@ export class Listing {
       !warnings.length && !this.failed?.size ? catalog.links.get(cacheKey, this.directory.tracks) : undefined;
     const loaded = new Map<string, Uint8Array>();
     const scopes: Awaited<ReturnType<Listing['prepare']>>[] = [];
-    if (!cached) for (const group of groups) scopes.push(await this.prepare(banks, group, loaded, positions));
+    if (!cached)
+      for (const group of groups) scopes.push(await this.prepare(banks, group, loaded, positions, parallel));
     const prefetch = cached?.prefetch ?? scopes.map((scope) => scope.prefetch);
+    const fragments: Fragment[] = [];
     for (const clip of this.clips.values()) {
       const { id, source, bytes, type, issue } = clip.track;
       const places = positions.get(id)!;
@@ -215,6 +271,10 @@ export class Listing {
       if (!candidates.size) continue;
       check();
       if (this.failed?.has(source)) continue;
+      if (parallel) {
+        fragments.push({ track: clip.track, read: clip.read, candidates });
+        continue;
+      }
       try {
         const result = await catalog.tools.media.matchWem(id, await clip.read(), candidates);
         if (result.matches.length) clip.track.fragment = true;
@@ -230,6 +290,7 @@ export class Listing {
         this.failed.set(key(id, source), error);
       }
     }
+    if (fragments.length) await matchFragments(banks, fragments, packs);
     if (target.prime && !joint) {
       try {
         await markOrdinary(banks, target.prime, paths.keys(), ids, this.directory.tracks);
@@ -240,13 +301,19 @@ export class Listing {
         banks.releaseExcept(new Set([...archives.values()].flat()));
       }
     }
+    if (storage && !warnings.length && (scope.with_events === false || cached)) {
+      await storage.put(recordsToSave, cached?.rows, check.signal);
+      check();
+    }
     if (cached) {
       this.reused = cached.rows;
       return;
     }
-    this.remember = (rows) => {
-      if (!warnings.length && !this.failed?.size)
-        catalog.links.set(cacheKey, this.directory.tracks, prefetch, rows);
+    this.remember = async (rows, signal) => {
+      if (warnings.length || this.failed?.size) return;
+      if (storage) await storage.put(recordsToSave, rows, signal);
+      if (rememberMap) catalog.mapListings.set(target.alias, recordsToSave, rows);
+      else catalog.links.set(cacheKey, this.directory.tracks, prefetch, rows);
     };
     this.link = () => {
       const results = scopes.map(({ group, graph, ready, visible }) => ({
@@ -259,14 +326,19 @@ export class Listing {
     };
   }
 
-  private async prepare(banks: Banks, group: Group, loaded: Map<string, Uint8Array>, positions: Locations) {
+  private async prepare(
+    banks: Banks,
+    group: Group,
+    loaded: Map<string, Uint8Array>,
+    positions: Locations,
+    parallel: boolean,
+  ) {
     const graph = banks.catalog.tools.events.graph();
     this.graphs.push(graph);
     const ready = new Set<string>();
     const declared = pathsOf(group.units);
     const prefetch: Prefetch = new Map();
-    for (const path of declared) {
-      if (!eventBank.test(path)) continue;
+    const read = async (path: string) => {
       banks.check();
       try {
         let data = loaded.get(path);
@@ -283,8 +355,20 @@ export class Listing {
           if (others.some((part) => part.length !== first.length || part.some((v, i) => v !== first[i])))
             throw new Error('同路径事件库内容不同');
           data = first;
-          loaded.set(path, data);
+          if (!parallel) loaded.set(path, data);
         }
+        return { path, data };
+      } catch (error) {
+        return { path, error };
+      }
+    };
+    const paths = [...declared].filter((path) => eventBank.test(path));
+    for await (const result of banks.files.readPaths(paths, 'entries', parallel, read)) {
+      const { path } = result;
+      banks.check();
+      try {
+        if ('error' in result) throw result.error;
+        const { data } = result;
         await graph.addBank(path, data);
         ready.add(path);
         const linked = pathsOf(group.units.filter((u) => u.bankPath.includes(path)));
@@ -307,17 +391,42 @@ export class Listing {
     return { group, graph, ready, visible, prefetch };
   }
 
+  // 仅浏览声音时不提前求解事件。首次切到事件视图再补齐，并核对现有目录。
+  private async completeEvents(catalog: Catalog, target: Target, scope: TrackScope, signal: AbortSignal) {
+    const full = await Listing.open(
+      catalog,
+      target,
+      { ...scope, with_events: true },
+      guard(signal, () => {}),
+    );
+    try {
+      const { tracks } = this.directory;
+      if (
+        tracks.length !== full.directory.tracks.length ||
+        tracks.some((track, i) => track.position !== full.directory.tracks[i].position)
+      )
+        throw new Error('媒体目录已变化，请刷新。');
+      const rows = await full.loadEvents(catalog, target, signal);
+      this.directory.warnings!.push(...full.directory.warnings!);
+      return rows;
+    } finally {
+      full.close();
+    }
+  }
+
   async loadEvents(catalog: Catalog, target: Target, signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (this.directory.events) return this.directory.events;
     if (this.reused) return (this.directory.events = this.reused);
     return this.pending.get(true, signal, async (shared) => {
+      if (this.complete) return (this.directory.events = await this.complete(shared));
       const rows = this.link!();
       const warnings: string[] = [];
       await annotate(rows, target, catalog, warnings, shared);
       shared.throwIfAborted();
       this.directory.warnings!.push(...warnings);
-      this.remember?.(rows);
+      await this.remember?.(rows, shared);
+      shared.throwIfAborted();
       this.releaseGraph();
       return (this.directory.events = rows);
     });
@@ -326,6 +435,7 @@ export class Listing {
   private releaseGraph() {
     this.link = undefined;
     this.remember = undefined;
+    this.complete = undefined;
     for (const graph of this.graphs) graph.close();
     this.graphs = [];
   }

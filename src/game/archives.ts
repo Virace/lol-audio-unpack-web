@@ -9,8 +9,9 @@ import {
 import wasmUrl from 'league-tools-web/all.wasm?url';
 import { ZSTDDecoder } from 'zstddec';
 import { readSignal } from '../reads';
-import type { GameFiles, GameSource } from './files';
+import type { GameFiles } from './files';
 import { WadFile, type WadPool } from './wad-pool';
+import { prefetchRanges, readWindows, type WindowRange } from './windows';
 import type { LcuCache } from '../cdn/assets';
 
 // 同步检查与底层区间读取共用同一信号，既能丢弃迟到结果，也能停掉仍在传输的分片。
@@ -158,30 +159,47 @@ export class Archives {
     return reading;
   }
 
+  private hint(path: string, mode: 'entries' | 'headers' | 'small'): WindowRange[] {
+    let hit: Origin;
+    try {
+      hit = this.unique(path);
+    } catch {
+      // 缺失或不唯一的条目交给原查询处理，不提前读取任一候选。
+      return [];
+    }
+    const { offset, compressedSize, size } = hit.entry;
+    if (!compressedSize || size > limit || compressedSize > limit || (mode === 'small' && compressedSize > 1024))
+      return [];
+    // 读取容器目录只需预取首字节所在的分片，避免下载整份 WPK。
+    const length = mode === 'headers' ? 1n : BigInt(compressedSize);
+    return [{ input: hit.file.input, offset, length, decoded: mode === 'entries' ? size : 0 }];
+  }
+
+  windows<T>(items: T[], locate: (item: T) => WindowRange[]) {
+    return readWindows(items, locate, this.signal);
+  }
+
+  // 只并行获取独立的输入。返回后按声明顺序登记位置、警告和事件图。
+  async *readPaths<T>(
+    paths: string[],
+    mode: 'headers' | 'entries',
+    parallel: boolean,
+    load: (path: string) => Promise<T>,
+  ) {
+    if (!parallel) {
+      for (const path of paths) yield await load(path);
+      return;
+    }
+    for await (const batch of this.windows(paths, (path) => this.hint(path, mode))) {
+      yield* await readInOrder(true, batch, load);
+    }
+  }
+
   async prefetch(paths: string[], mode: 'entries' | 'headers' | 'small' = 'entries') {
     if (!this.remote) return;
-    const groups = new Map<GameSource, { offset: bigint; length: bigint }[]>();
-    for (const path of paths) {
-      let hit: Origin;
-      try {
-        hit = this.unique(path);
-      } catch {
-        // 缺失或不唯一的条目交给原查询处理，不提前读取任一候选。
-        continue;
-      }
-      const { input } = hit.file;
-      const { offset, compressedSize, size } = hit.entry;
-      if (!compressedSize || size > limit || compressedSize > limit) continue;
-      if (mode === 'small' && compressedSize > 1024) continue;
-      const ranges = groups.get(input) ?? [];
-      // 读取容器目录只需预取首字节所在的分片，避免下载整份 WPK。
-      ranges.push({ offset, length: mode === 'headers' ? 1n : BigInt(compressedSize) });
-      groups.set(input, ranges);
-    }
-    await Promise.all(
-      [...groups].map(async ([input, ranges]) => {
-        if (ranges.length > 1) await input.prefetch?.(ranges, this.signal);
-      }),
+    await prefetchRanges(
+      paths.flatMap((path) => this.hint(path, mode)),
+      this.signal,
     );
   }
 
