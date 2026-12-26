@@ -186,6 +186,7 @@ export function createBackend(resources: Resources): Backend {
             'parameters',
             'sharing',
             'family',
+            'classicChampions',
             'multiSkin',
             'ownership',
             'locate',
@@ -334,6 +335,35 @@ export function createBackend(resources: Resources): Backend {
         );
         verify();
         return structuredClone(result.sharing);
+      },
+      async classicChampions(input, ctx) {
+        ctx = observed(ctx);
+        check(ctx);
+        const client = sources.catalog;
+        if (!client) throw failure('expired', ctx.language);
+        const scope = input?.scope;
+        if (
+          !client.remote ||
+          !scope ||
+          Object.keys(scope).length !== 3 ||
+          Object.keys(input).length !== 2 ||
+          (input.all === true
+            ? input.champion !== undefined
+            : input.all !== undefined || typeof input.champion !== 'string')
+        )
+          throw failure('invalid', ctx.language);
+        const { source_ref, source_stamp, locale } = client.source;
+        if (scope.source_ref !== source_ref || scope.source_stamp !== source_stamp || scope.locale !== locale)
+          throw failure('expired', ctx.language);
+        if (
+          input.champion !== undefined &&
+          !client.source.entries.some((e) => e.group === 'champion' && !e.special && e.id === input.champion)
+        )
+          throw failure('invalid', ctx.language);
+        const verify = sourceCheck(client, ctx);
+        const result = await client.classicChampions(input.champion, verify.signal);
+        verify();
+        return structuredClone(result);
       },
       async skinFamily(scope, ctx) {
         const { client, verify } = request(scope, ctx);
