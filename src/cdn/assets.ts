@@ -59,11 +59,18 @@ export class LcuCache {
   ): Promise<T> {
     const key = [this.identity, locale, path].join('/');
     const modes = path === 'map-assets/map-assets';
-    const eligible = modes || path === 'champion-summary' || path === 'maps';
+    const hero = /^champions\/(\d+)$/.exec(path);
+    const eligible = modes || hero || path === 'champion-summary' || path === 'maps' || path === 'skinlines';
     const parse = (bytes: Uint8Array) => JSON.parse(new TextDecoder().decode(bytes));
     if (!eligible) return parse(await load());
-    const valid = (data: unknown) =>
-      modes ? !!data && typeof data === 'object' && !Array.isArray(data) : Array.isArray(data);
+    const valid = (data: unknown) => {
+      if (!modes && !hero) return Array.isArray(data);
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+      // 只缓存与所选条目同号的资料。别名、主款和炫彩仍由 Names 对照当前名单。
+      return (
+        !hero || ('id' in data && data.id === Number(hero[1]) && 'skins' in data && Array.isArray(data.skins))
+      );
+    };
     const cached = await this.storage.get('metadata', 'LCU', key, signal);
     if (cached?.bytes.length === size) {
       try {

@@ -16,7 +16,7 @@
 
 ## 接入工作台
 
-本仓当前实现工作台 **API 1.3**、资源格式 **1**，最低适配工作台 **1.1.0**。完整协议与可选能力定义见 [工作台 v1 契约](https://github.com/Virace/lol-audio-unpack-workbench/tree/main/contract/v1)。
+本仓当前实现工作台 **API 1.3**、资源格式 **1**。已发布的 [工作台 1.2.0](https://github.com/Virace/lol-audio-unpack-workbench/releases/tag/v1.2.0) 支持随包版本候选。[动态版本列表](#riot-cdn-版本列表)需搭配支持 `riotCdn.versions` 的工作台构建。
 
 以下示例假定宿主将本仓构建产物 `dist/` 部署在 `backend/`，工作台接入包放在 `workbench/`，并在同级提供配套资源 `lau-resources-v1.json`：
 
@@ -43,17 +43,24 @@ await workbench.ready;
 uv run --locked python -B -m lol_audio_unpack.web.resources --output lau-resources-v1.json
 ~~~
 
+### Riot CDN 版本列表
+
+每次展开版本菜单时，工作台调用 `backend.manifestVersions(ctx)`。后端请求同源 `/audio-data/v1/versions.json`，用 ETag 复核更新。该路径可由独立 Worker 提供。启动和握手不读版本表，选择版本后点击「检测可用性」才核实清单和配音。
+
+版本表包含按主次号数值升序的 `live` 数组和同格式的单条 `pbe` 记录或 `null`。每行只含 `patch`（例如 `16.24`）、`gameId` 和 `lcuId`（两个不同的 16 位大写十六进制字符串）。正式服每个补丁只出现一次，双 ID 组合不能重复。菜单先列当前 PBE，再从新到旧列出正式服。
+
+更新失败时，显示当前会话中最近一次成功获取的正式服列表。首次获取失败则使用随包候选，重新展开即可重试。有效空表不会补入随包候选，仍可手填 ID 或选择文件。
+
 ## 本地构建
 
 需要 **Node.js 24**（见 `.node-version`），无需 Rust、Python 或本地游戏文件。
 
 ~~~powershell
 npm ci
-npm run check
 npm run build
 ~~~
 
-- `npm run check`：执行 TypeScript 类型检查。
+- `npm run check` 适合单独检查 TypeScript 类型。完整构建已包含这一步。
 - `npm run build`：类型检查、构建 `dist/` 并生成第三方许可声明 `dist/NOTICE.txt`。
 - `npm run package`：生成可发布的后端 ZIP 与清单，详见 [发行说明](RELEASING.md)。
 

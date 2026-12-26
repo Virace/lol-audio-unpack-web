@@ -83,8 +83,8 @@ export type Feature =
   | 'retry';
 
 export interface Capabilities {
-  /** 1.1 提供单 GAME。1.2 另声明 pairs 时支持成对检测。空数组表示只接收手动输入。 */
-  riotCdn?: { manifests: ManifestEntry[]; pairs?: ManifestPair[] };
+  /** 默认提供单 GAME。pairs 启用成对检测，versions 允许展开菜单时请求新候选。 */
+  riotCdn?: { manifests: ManifestEntry[]; pairs?: ManifestPair[]; versions?: true };
   sources: ('game' | 'library')[];
   targets: ('champion' | 'map' | 'item')[];
   selection: 'listing' | 'session';
@@ -138,8 +138,12 @@ export type Authorization =
     } & ErrorRecord);
 export type ManifestEntry = { manifest_id: string; version: string };
 export type ManifestPair = { game: ManifestEntry; lcu: ManifestEntry };
+export type ManifestVersions = {
+  pairs: (ManifestPair & { channel: 'live' | 'pbe' })[];
+  stale?: true;
+};
 export type ManifestPart = { manifest_id: string } | { file: Uint8Array<ArrayBuffer> };
-/** 省略 LCU 时使用 1.1 的顶层单份输入。成对输入中每个角色独立使用 ID 或文件。 */
+/** 省略 LCU 时使用顶层单份输入。成对输入中每个角色独立使用 ID 或文件。 */
 export type ManifestInput = (ManifestPart | { game: ManifestPart; lcu: ManifestPart }) & {
   bundle_url?: string;
 };
@@ -208,6 +212,8 @@ export type Extensions<Binary = Uint8Array> = {
 export interface Backend<Binary = Uint8Array> {
   describe(context: CallContext): Promise<Description>;
   resources(input: { revision: string }, context: CallContext): Promise<Resources>;
+  /** 仅在 riotCdn.versions 启用且展开菜单时读取，顺序和渠道由当前后端提供。 */
+  manifestVersions?(context: CallContext): Promise<ManifestVersions>;
   /** 仅在 riotCdn 声明时调用。检测保留原来源，open 成功后才切换。 */
   inspectManifest?(input: ManifestInput, context: CallContext): Promise<ManifestChoice>;
   /** 没有本机 setup 时必需。直接在点击或释放拖放的事件中调用。 */

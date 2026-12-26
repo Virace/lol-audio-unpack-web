@@ -12,6 +12,12 @@ export function namingTag(row: RawEvent) {
   return confirmedDialogue.has(row) ? 'other' : row.tag;
 }
 
+// WeakSet 不随目录序列化，恢复时须保留原始命名分类。
+export function restoreDialogue(row: RawEvent) {
+  if (row.tag !== 'dialogue') throw new Error('对话分类记录不一致。');
+  confirmedDialogue.add(row);
+}
+
 async function loadCore() {
   const response = await fetch(coreUrl);
   if (!response.ok) throw new Error('无法加载事件语义内核。');

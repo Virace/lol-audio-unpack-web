@@ -13,6 +13,7 @@ import { Files } from './game/files';
 import { createTools } from './game/archives';
 import { Manifests } from './cdn/sessions';
 import { LcuCache } from './cdn/assets';
+import { ListingStore } from './game/listing-store';
 import { observed, stopReading } from './cdn/feedback';
 import { failure } from './cdn/transport';
 import { image, Portraits } from './portraits';
@@ -80,6 +81,7 @@ export class Sources {
 
   constructor(
     private classic: string,
+    private revision: string,
     private reset: () => void,
   ) {}
 
@@ -146,7 +148,10 @@ export class Sources {
     try {
       const portraitKey = remote?.lcuKey;
       const cache = portraitKey ? new LcuCache(this.manifests.storage, portraitKey) : undefined;
-      client = new Catalog(await createTools(signal), files, cache);
+      const listings = remote?.gameKey
+        ? new ListingStore(this.manifests.storage, remote.gameKey, portraitKey, this.revision)
+        : undefined;
+      client = new Catalog(await createTools(signal), files, cache, listings);
       verify();
       await client.connect(ref, locale, this.classic, verify, signal);
       verify();

@@ -7,6 +7,8 @@ import { champs, maps, type GameFiles } from './files';
 import { mapModes, type MapModes, Names, optional } from './names';
 import { WadPool } from './wad-pool';
 import { EventCache } from './event-cache';
+import { MapCache } from './snapshot';
+import type { ListingStore } from './listing-store';
 import type { BankUnit } from 'league-tools-web';
 
 const assetsRoot = 'plugins/rcp-be-lol-game-data/global/';
@@ -19,6 +21,7 @@ export class Catalog {
   private readonly wads = new WadPool();
   readonly declarations = new ReadCache<string, BankUnit[]>(256);
   readonly links = new EventCache();
+  readonly mapListings = new MapCache();
   private targets = new Map<string, Target>();
   private heroes = new Map<string, Entry>();
   private names?: Names;
@@ -31,6 +34,7 @@ export class Catalog {
     readonly tools: Tools,
     private files: GameFiles,
     private cache?: LcuCache,
+    readonly listings?: ListingStore,
   ) {}
 
   get remote() {
@@ -213,7 +217,10 @@ export class Catalog {
   }
 
   private numbers(target: Target, signal?: AbortSignal) {
-    return this.numbered.get(target.alias, signal, (shared) => this.scanNumbers(target, shared));
+    return this.numbered.get(target.alias, signal, (shared) => {
+      const scan = () => this.scanNumbers(target, shared);
+      return this.listings ? this.listings.skins(this, target, shared, scan) : scan();
+    });
   }
 
   private async scanNumbers(target: Target, signal: AbortSignal) {
@@ -285,7 +292,11 @@ export class Catalog {
     return entry && this.names?.subject(entry, number, signal);
   }
 
-  async archives(target: Target, signal?: AbortSignal) {
+  archive(name: string, signal: AbortSignal) {
+    return Archives.open(this.files, [name], this.tools, signal, { pool: this.wads });
+  }
+
+  archivePaths(target: Target) {
     const dir = (target.map ? maps : champs) + '/';
     const language = this.source.locale;
     const alias = target.prime?.alias ?? target.alias;
@@ -296,7 +307,13 @@ export class Catalog {
       const common = dir + 'Common.' + language + '.wad.client';
       if (this.files.has(common)) paths.push(common);
     }
-    return Archives.open(this.files, paths, this.tools, signal, { pool: this.remote ? this.wads : undefined });
+    return paths;
+  }
+
+  async archives(target: Target, signal?: AbortSignal) {
+    return Archives.open(this.files, this.archivePaths(target), this.tools, signal, {
+      pool: this.remote ? this.wads : undefined,
+    });
   }
 
   // 已解压的条目可能命中缓存。交付与试听前重新打开原始 WAD，核对版本和读权限。
@@ -359,6 +376,7 @@ export class Catalog {
     this.mapData.clear();
     this.declarations.clear();
     this.links.clear();
+    this.mapListings.clear();
     this.wads.close();
   }
 }

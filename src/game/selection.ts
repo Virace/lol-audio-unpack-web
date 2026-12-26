@@ -12,8 +12,8 @@ export function scopeKey(scope: TrackScope) {
 export class Selection {
   private issued = new Map<string, string>();
 
-  issue(scope: TrackScope, listing: Listing) {
-    this.issued.set(listing.directory.stamp, scopeKey(scope));
+  issue(key: string, listing: Listing) {
+    this.issued.set(listing.directory.stamp, key);
   }
 
   clear() {

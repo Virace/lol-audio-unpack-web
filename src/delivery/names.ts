@@ -158,10 +158,8 @@ export async function filenames(
   }
   const rows = [...events].sort(order);
   const event = preferred ? rows.find((e) => e.name === preferred) : rows[0];
-  if (preferred && !event) throw new Error('所选事件与媒体位置不符。');
   let stem: string;
   if (input.filename) {
-    if (input.items.length !== 1) throw new Error('自定义文件名仅适用于单个位置。');
     stem = customName(input.filename, resources, input);
   } else if (track.lobby) {
     const prefix = !input.organized && input.prefix_lobby ? hero() + ' · ' : '';

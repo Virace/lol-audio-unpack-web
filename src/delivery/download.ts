@@ -286,7 +286,7 @@ class Preparation {
     check();
     const { files, contents, failures, skipped } = this;
     const plan: Preview = { files, skipped };
-    if (this.input.allowPartial && failures.length) plan.failures = failures;
+    if (failures.length) plan.failures = failures;
     if (!files.length) return plan;
     if (failures.length || this.input.zip || files.length > 1 || files[0].folder)
       plan.archive = 'LAU-' + client.source.locale + '.zip';

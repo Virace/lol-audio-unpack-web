@@ -4,6 +4,8 @@ import type { Failure, Role } from './transport';
 import { retry, timeoutMs, type Notify } from './retry';
 import { BundleFeedback } from './bundle-feedback';
 import type { Sample } from './feedback';
+import type { ChunkCost } from '../game/files';
+import { cacheBytes, prefetchBudget } from '../game/windows';
 
 export type Open = {
   role: Role;
@@ -20,13 +22,14 @@ export type Index = ManifestEntry & {
 };
 export type Command = { id: number; observe?: boolean } & (
   | { open: Open }
+  | { plan: Prefetch }
   | { read: Read | Prefetch; batch?: number }
   | { cancel: true }
   | { finish: number }
   | { sync: number }
 );
 export type Reply = { id: number } & (
-  | { value: Index | Uint8Array<ArrayBuffer> | undefined }
+  | { value: Index | Uint8Array<ArrayBuffer> | ChunkCost[] | undefined }
   | { retry: Parameters<Notify>[0] }
   | { sample: Sample }
   | { sync: number }
@@ -66,7 +69,6 @@ const bundlePolicy = { timeoutMs, retry };
 const pending = new Map<number, AbortController>();
 const observers = new Set<number>();
 const batches = new Map<number, Map<bigint, ManifestError>>();
-const cacheBytes = 16 * 1024 ** 2;
 
 // 缓存只提供版本原文。按当前清单实际选中的文件重新核对格式和构建号。
 function parseBuild(role: Role, name: string, value: unknown): Pick<Index, 'version' | 'builds'> | undefined {
@@ -186,6 +188,20 @@ async function inspect({ raw, expected, bundles, role, cachedBuild }: Open, opti
   return { manifest_id, archives, ...(await inspectVersion(role, options, cachedBuild)) };
 }
 
+// 一次规划同一 WAD 的全部候选。只传分片身份和展开成本，主线程按实际消费顺序切批。
+function plan({ path, ranges }: Prefetch): ChunkCost[] {
+  const file = manifest.openFile(path);
+  try {
+    return file.plan(ranges).parts.map(({ request, chunk }) => ({
+      request,
+      id: chunk.id,
+      size: Number(chunk.size),
+    }));
+  } finally {
+    file.close();
+  }
+}
+
 async function read(request: Read | Prefetch, signal: AbortSignal, id: number, batch?: number) {
   const file = manifest.openFile(request.path);
   const options = { signal, operationId: String(id) };
@@ -215,7 +231,7 @@ async function read(request: Read | Prefetch, signal: AbortSignal, id: number, b
     if ('ranges' in request) {
       // 只为本次明确要读的小条目合并连续区间，避免一批声明挤掉大部分试听缓存。
       const { ranges } = request;
-      const budget = BigInt(cacheBytes / 4);
+      const budget = BigInt(prefetchBudget);
       if (ranges.reduce((sum, r) => sum + r.length, 0n) > budget) return;
       let expanded = 0n;
       for (const { chunks } of transfers()) {
@@ -269,7 +285,9 @@ self.onmessage = async ({ data }: MessageEvent<Command>) => {
     const value =
       'open' in data
         ? await inspect(data.open, { signal: controller.signal, operationId: String(id) })
-        : await read(data.read, controller.signal, id, data.batch);
+        : 'plan' in data
+          ? plan(data.plan)
+          : await read(data.read, controller.signal, id, data.batch);
     if (data.observe) feedback.finish(id, false);
     send({ id, value }, value instanceof Uint8Array ? [value.buffer] : []);
   } catch (error) {

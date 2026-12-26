@@ -49,9 +49,6 @@ export class Readers {
     if (batch) batches.set(this.signal, batch);
   }
 
-  get busy() {
-    return this.count > 0;
-  }
   private count = 0;
   private pending = new Set<Promise<unknown>>();
   private readonly controller = new AbortController();

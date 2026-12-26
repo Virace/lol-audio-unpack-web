@@ -1,23 +1,11 @@
-import type { CallContext, Cancellation, ManifestChoice, ManifestInput, ManifestPair } from '../../contract/v1';
+import type { CallContext, Cancellation, ManifestChoice, ManifestInput } from '../../contract/v1';
 import { Readers, readSignal, type Shared } from '../reads';
 import { ManifestFiles, Reader, type Source } from './reader';
 import { base, downloadManifest, failure, validate, type Part, type Role } from './transport';
 import { cacheNotice, stopReading } from './feedback';
 import { digest, ResourceStore } from './storage';
 
-// 仅作候选，实际版本和配音必须通过检测取得。握手不查询版本服务。
-const manifests = [
-  { version: '16.24.8469498', manifest_id: '71598DE0893FA296' },
-  { version: '10.11.3233164', manifest_id: '0B0F3C271A92C902' },
-];
-
-const pairs: ManifestPair[] = [
-  { game: manifests[0], lcu: { version: '16.24.848.5056', manifest_id: '02E01938AE89B069' } },
-  { game: manifests[1], lcu: { version: '10.11.322.2991', manifest_id: 'B7BB62282C6C68D2' } },
-];
-export const candidates = { manifests, pairs };
-
-type Session = { choice: ManifestChoice; files: ManifestFiles; lcuKey?: string };
+type Session = { choice: ManifestChoice; files: ManifestFiles; gameKey?: string; lcuKey?: string };
 type Loaded = Source & {
   keys: Set<string>;
   users: number;
@@ -198,9 +186,11 @@ export class Manifests {
     return false;
   }
 
-  private combine(game: Source, lcu?: Source): Session {
+  private combine(game: Loaded, lcu: Loaded | undefined, persistent: boolean): Session {
+    // 文件输入可与同内容的 ID 共享 Reader，但不得继承另一次检测的持久缓存权限。
     for (const session of this.sessions.values()) {
-      if (session.files.game === game && session.files.lcu === lcu) return session;
+      if (session.files.game === game && session.files.lcu === lcu && !!session.gameKey === persistent)
+        return session;
     }
     const files = new ManifestFiles(game, lcu);
     if (files.closed) throw failure('expired');
@@ -209,7 +199,12 @@ export class Manifests {
     const locale = ['zh_CN', 'en_US'].find((code) => locales.includes(code)) ?? locales[0];
     const choice: ManifestChoice = { manifest_id, version, locales, locale, source_ref: crypto.randomUUID() };
     if (lcu) choice.lcu = { manifest_id: lcu.index.manifest_id, version: lcu.index.version };
-    const session = { choice, files };
+    const session = {
+      choice,
+      files,
+      gameKey: persistent ? identity(game) : undefined,
+      lcuKey: persistent && lcu ? identity(lcu) : undefined,
+    };
     this.sessions.set(choice.source_ref, session);
     return session;
   }
@@ -257,7 +252,7 @@ export class Manifests {
             : '请选择两份不同且游戏主次版本一致的 GAME 和 LCU 清单。';
         throw Object.assign(new Error(error), { error_code: 'invalid', error });
       }
-      const session = this.combine(audio, data);
+      const session = this.combine(audio, data, !!storage);
       if (storage) {
         // 两个角色及版本都通过后，才保存从默认地址实际取得的 RMAN。文件不参与写入。
         await Promise.all(
@@ -282,7 +277,6 @@ export class Manifests {
         pair.throwIfAborted();
         if (this.closed || session.files.closed) throw failure('expired', language);
       }
-      session.lcuKey = storage && data ? identity(data) : undefined;
       return structuredClone(session.choice);
     } finally {
       // 任何一侧失败都取消另一侧尚未完成的等待，其他请求仍可继续使用共享读取。
