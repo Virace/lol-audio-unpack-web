@@ -139,6 +139,8 @@ async function inspect({ raw, expected, bundles, role, cachedBuild }: Open, opti
     // Riot 跨域响应可能隐藏 Content-Range。仍要求 206、可见范围、长度和分片内容全部匹配。
     source: feedback.source,
     cacheBytes,
+    // 只在同一 GAME Bundle 内合并临近分片。每次读取的额外字节有上限，仍发单段 Range。
+    readGapBytes: role === 'GAME' ? 32 * 1024 : 0,
     // LCU 的小头像分散在许多独立区间。后台最多占 24 路，保留 4 路给详情和原画。
     concurrency: role === 'LCU' ? 28 : 12,
     // 只有绑定执行物理区间重试。不要再设置顶层 attempts 或包裹逻辑文件读取。
@@ -231,15 +233,10 @@ async function read(request: Read | Prefetch, signal: AbortSignal, id: number, b
         }
     }
     if ('ranges' in request) {
-      // 只为本次明确要读的小条目合并连续区间，避免一批声明挤掉大部分试听缓存。
-      const { ranges } = request;
+      // 跨 WAD 窗口已按消费顺序限制了解压量。直接预取也必须整组装得下，避免挤掉试听缓存。
       const budget = BigInt(prefetchBudget);
-      if (ranges.reduce((sum, r) => sum + r.length, 0n) > budget) return;
-      let expanded = 0n;
-      for (const { chunks } of transfers()) {
-        for (const chunk of chunks) expanded += chunk.size;
-      }
-      if (expanded <= budget) await file.prefetch(ranges, options);
+      const batches = file.planBatches(ranges, { maxLogicalBytes: budget, maxExpandedBytes: budget });
+      if (batches.length === 1 && !batches[0].oversized) await file.prefetch(ranges, options);
       return;
     }
     return await file.readAt(request.offset, BigInt(request.length), options);
