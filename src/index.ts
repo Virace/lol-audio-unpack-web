@@ -12,7 +12,7 @@ import type {
 } from '../contract/v1';
 import { version } from '../package.json';
 import { ReadCache, readSignal } from './reads';
-import { guard, type Check } from './game/archives';
+import { guard, readInOrder, type Check } from './game/archives';
 import type { Catalog, Target } from './game/catalog';
 import { inspect, locateMedia, ownership, skinIds } from './game/banks';
 import { family, skinSharing } from './game/sharing';
@@ -453,9 +453,10 @@ export function createBackend(resources: Resources): Backend {
         if (stamp !== listing.directory.stamp) throw new Error('媒体目录已失效，请刷新。');
         if (save) throw new Error('浏览器模式不支持自动入库。');
         if (items.length < 1 || items.length > 16) throw new Error('请一次查询 1 至 16 个位置。');
-        const results: Probe[] = [];
-        // 按位置逐条打开，避免同时保留整批原件。缓存仅跟随本次目录中的轨道对象。
-        for (const item of items) {
+        // 多位置调用按原顺序返回。大原件单独排队，避免并行解码时占用整批原件的内存。
+        let large = Promise.resolve();
+        const results = await readInOrder(client.remote, items, async (item): Promise<Probe> => {
+          verify();
           try {
             const clip = listing.locate({ ...item, scope, stamp });
             if (clip.track.fragment) {
@@ -463,17 +464,27 @@ export function createBackend(resources: Resources): Backend {
                 ctx.language === 'en'
                   ? 'Select the complete audio. This is a prefetch fragment.'
                   : '这是预加载片段，请选择完整来源。';
-              results.push({ error });
-              continue;
+              return { error };
             }
             let info = parameters.get(clip.track);
             if (info && client.remote) cacheNotice(verify.signal, scope.lobby ? 'LCU' : 'GAME');
             if (!info) {
-              const decoder = await import('./audio/decode');
-              info = await decoder.parameters(await readClip(clip, verify), clip.filename);
+              const probe = async () => {
+                const [decoder, bytes] = await Promise.all([import('./audio/decode'), readClip(clip, verify)]);
+                return decoder.parameters(bytes, clip.filename);
+              };
+              if (clip.track.bytes > 4 * 1024 ** 2) {
+                const next = large.then(probe);
+                large = next.then(
+                  () => {},
+                  () => {},
+                );
+                info = await next;
+              } else info = await probe();
+              verify();
               parameters.set(clip.track, info);
             }
-            results.push({ ...info });
+            return { ...info };
           } catch (cause) {
             verify();
             let error = ctx.language === 'en' ? 'Could not read the audio parameters.' : '无法读取音频参数。';
@@ -489,10 +500,10 @@ export function createBackend(resources: Resources): Backend {
                 ctx.language === 'en'
                   ? 'Cannot read the game folder. Check read access.'
                   : '无法读取游戏目录，请检查读取权限。';
-            results.push({ error });
+            return { error };
           }
-          verify();
-        }
+        });
+        verify();
         return results;
       },
     },

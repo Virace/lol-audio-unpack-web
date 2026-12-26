@@ -85,8 +85,7 @@ export async function readInOrder<T, U>(remote: boolean, items: T[], load: (item
 export class Archives {
   private parts = new Map<string, { file: WadFile; release: () => void }>();
   private readonly lifetime = new AbortController();
-  private queue = Promise.resolve();
-  private signal: AbortSignal;
+  private readonly signal: AbortSignal;
 
   private constructor(
     readonly remote: boolean,
@@ -137,24 +136,22 @@ export class Archives {
     return file.read(entry, signal ?? this.signal);
   }
 
-  window({ file, entry }: Origin) {
-    return file.window(entry, () => this.signal);
-  }
-
-  // 绑定把区间源固定到 WAD。目录建好后，试听、参数和交付各用自己的取消信号，
-  // 同一组远端窗口按次借用，不能把先前加载列表的信号带到新的读取里。
-  read<T>(signal: AbortSignal | undefined, run: () => Promise<T>) {
-    if (!this.remote) return run();
-    const reading = this.queue.then(() => {
-      this.signal = this.untilClosed(signal);
-      this.signal.throwIfAborted();
-      return run();
-    });
-    this.queue = reading.then(
-      () => {},
-      () => {},
-    );
-    return reading;
+  async window({ file, entry }: Origin) {
+    // 每个媒体窗口单独借用调用方信号。目录解析仍使用原信号，其他窗口不受影响。
+    let owner: AbortSignal | undefined;
+    const input = await file.window(entry, () => owner ?? this.signal);
+    const read = async <T>(signal: AbortSignal, run: () => Promise<T>, concurrent: () => Promise<T>) => {
+      if (!this.remote) return run();
+      if (owner) return concurrent();
+      owner = this.untilClosed(signal);
+      try {
+        owner.throwIfAborted();
+        return await run();
+      } finally {
+        owner = undefined;
+      }
+    };
+    return { input, read };
   }
 
   private hint(path: string, mode: 'entries' | 'headers' | 'small'): WindowRange[] {

@@ -13,7 +13,6 @@ export class Reader {
   private calls = new Map<number, Pending>();
   private draining = new Set<Pending>();
   private queued = new Map<() => void, number>();
-  private foreground = 0;
   private background = 0;
   private next = 0;
   closed = false;
@@ -31,10 +30,10 @@ export class Reader {
   }
 
   async read(read: Read, signal?: AbortSignal) {
-    // 后台读只占部分窗口。前台到达后先停止派发新的后台请求，不打断已共享的区间。
+    // 后台只占部分窗口，前台不排队。单个慢请求或重试不能冻结同一清单上的其他读取。
     const low = listener(signal)?.background;
-    const limit = this.role === 'GAME' ? 2 : low === 'portrait' && read.length <= smallPortrait ? 24 : 6;
-    if (low && (this.foreground || this.background >= limit)) {
+    const limit = this.role === 'LCU' && low === 'portrait' && read.length <= smallPortrait ? 24 : 6;
+    if (low && this.background >= limit) {
       await new Promise<void>((resolve, reject) => {
         signal?.throwIfAborted();
         if (this.closed) throw failure('expired', 'zh', this.role);
@@ -52,13 +51,13 @@ export class Reader {
         signal?.addEventListener('abort', cancel, { once: true });
       });
     } else if (low) this.background++;
-    else this.foreground++;
     try {
       return await this.call<Uint8Array<ArrayBuffer>>({ id: ++this.next, read }, signal);
     } finally {
-      if (low) this.background--;
-      else this.foreground--;
-      if (!this.foreground) for (const [start, budget] of this.queued) if (this.background < budget) start();
+      if (low) {
+        this.background--;
+        for (const [start, budget] of this.queued) if (this.background < budget) start();
+      }
     }
   }
 
