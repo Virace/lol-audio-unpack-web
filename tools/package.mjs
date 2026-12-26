@@ -15,6 +15,14 @@ const sha256 = (data) => hash('sha256', data);
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
 const commit = git('status', '--porcelain') ? null : git('rev-parse', 'HEAD');
 assert(/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(version));
+if (
+  process.env.GITHUB_REPOSITORY === repository &&
+  process.env.GITHUB_EVENT_NAME === 'push' &&
+  process.env.GITHUB_REF === 'refs/heads/main'
+) {
+  assert(commit && /^[a-f0-9]{40}$/.test(commit) && commit === process.env.GITHUB_SHA, '候选提交与推送不符');
+  assert(process.env.LAU_RESOURCES, '主分支候选缺少配套资源');
+}
 if (process.env.GITHUB_REF_TYPE === 'tag') {
   assert(commit && commit === process.env.GITHUB_SHA);
   assert.equal(process.env.GITHUB_REF_NAME, 'v' + version);

@@ -1,6 +1,6 @@
 # 发行与交付说明
 
-本文件面向维护者，记录本仓的打包产物、本地配对预览、发布草稿与跨仓同步工作台的流程。
+本文件面向维护者，记录本仓的打包产物、本地配对预览、发布草稿与测试站候选交接流程。
 
 ## 本地打包
 
@@ -61,24 +61,21 @@ npm run package
 
 推送与 `package.json` 版本一致的标签（如 `v0.0.1-pre.1`）后，工作流会自动校验标签、提交号与清单摘要，并创建 GitHub Release 草稿（含 `-` 后缀自动标记为预发布）：
 
-- 若近期公开发行中已有同 SHA-256 的 `lau-resources-v1.json`，工作流会自动复用并附入草稿。
-- 首次发布或资源修订变化时，维护者需在公开草稿前手动上传已核验的 `lau-resources-v1.json`，不可缺件公开。
+- 构建时从公开发行（含预发布）中按文件名与 SHA-256 查找 `lau-resources-v1.json`，取得原件后校验内容并附入草稿。下载内容与声明不符会中止构建。
+- 首次发布、资源修订变化或查询失败时，标签仍可制包。维护者须在公开草稿前补齐并核对资源，不可缺件公开。已有草稿的资源仍须匹配清单摘要。
 - 重跑工作流时会逐字节比对已有同名附件，仅补传缺失文件。
 
-## 自动通知工作台
+## 主分支候选与测试站通知
 
-[.github/workflows/notify-workbench.yml](.github/workflows/notify-workbench.yml) 监听本仓的公开发行事件（含预发布），并向 `Virace/lol-audio-unpack-workbench` 的 `deploy-site.yml` 派发同步任务。
+本仓每次推送到 `main`，`web-release` 都按推送的完整提交构建。使用与标签相同的[公开资源查找逻辑](tools/release-resources.mjs)，必须取得配套原件并通过打包、摘要与实际握手校验，才能上传后端 ZIP、清单和资源三件套。缺件或查询失败时，先核对公开附件及 [tools/resources.json](tools/resources.json)，修复后再重跑构建。未提交的工作树试包不能交接。
 
-**环境配置**：在本仓 GitHub Actions 的 `production` 环境（建议仅允许 `main` 分支）中配置：
+[通知工作流](.github/workflows/notify-workbench.yml) 等待该推送构建成功结束，再[核对运行和产物](tools/preview-candidate.mjs)。仅接受该次运行唯一且未过期的 `web-release`，核对来源提交、文件名、大小与摘要后向 `Virace/lol-audio-unpack-workbench` 的 `site-preview.yml@main` 发送 `workflow_dispatch`。三个字符串输入为完整提交 `web_sha`、运行 ID `web_run_id` 和产物 ID `web_artifact_id`。PR、手动构建、标签和公开发行（含预发布）均不触发通知。
+
+**接通顺序** 先确认工作台能接收测试入口并拒绝旧同步请求，核对仍在排队的旧任务。通知使用本仓 GitHub Actions 的 `preview` 环境（仅允许 `main`），与主站授权分开配置。
 
 - 变量 `WORKBENCH_APP_CLIENT_ID`
 - 密钥 `WORKBENCH_APP_PRIVATE_KEY`（完整 PEM）
 
 对应 GitHub App 仅需安装到 `Virace/lol-audio-unpack-workbench` 并授予 `Actions: write` 权限，本仓不保存任何 Cloudflare 凭据。
 
-**手动触发**：在 Actions 中选择 `main` 分支运行 `notify-workbench`：
-
-- `verify`（默认）会派发工作台工作流，检查认证、部署状态和域名，不执行站点部署。触发仍需远端操作授权。
-- `sync`：触发工作台重新选包并部署站点（用于补齐发行附件或通知失败后的补同步）。
-
-上述流程仅更新在线站点，不触发本机版 LAU 发版。
+**通知失败** 检查工作台入口和测试环境授权。获准后重跑对应的 `notify-workbench`，复用原构建和产物。若来源已重跑或产物已过期，旧通知会失败，需使用新构建对应的通知。受理只说明工作台已收到请求，装配与切站结果由工作台核对。主站另行选择已验证的组合。

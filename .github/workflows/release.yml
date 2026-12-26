@@ -9,7 +9,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: web-release-${{ github.ref }}
+  group: web-release-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -25,6 +25,11 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
       - run: npm ci
+      - name: 从公开附件匹配配套资源
+        if: github.repository == 'Virace/lol-audio-unpack-web' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/release-resources.mjs
       - run: npm run package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -62,13 +67,9 @@ jobs:
             .bundle.name == $zip and .bundle.sha256 == $digest' "$manifest" >/dev/null
           unzip -tq "$zip"
           files=("$manifest" "$zip")
-          # 首次或修订变化时需要把 LAU 导出的原件补到草稿。后续复用最近的同摘要附件。
           resource=lau-resources-v1.json
           expected=$(jq -r .resources.sha256 "$manifest")
-          asset=$(gh api "repos/$GH_REPO/releases?per_page=100" | jq -r --arg digest "sha256:$expected" --arg file "$resource" '
-            first(.[] | select(.draft == false) | .assets[] | select(.name==$file and .digest==$digest) | .id) // empty')
-          if [[ -n "$asset" ]]; then
-            gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$asset" > "$resource"
+          if [[ -f "$resource" ]]; then
             echo "$expected  $resource" | sha256sum -c -
             files+=("$resource")
           else
@@ -76,6 +77,11 @@ jobs:
           fi
           if gh release view "$tag" --json assets,isDraft > "$RUNNER_TEMP/current.json"; then
             jq -e '.isDraft' "$RUNNER_TEMP/current.json" >/dev/null
+            # 资源查找失败时，仍核对维护者已补入草稿的原件。
+            if [[ ! -f "$resource" ]] && jq -e --arg file "$resource" 'any(.assets[]; .name == $file)' "$RUNNER_TEMP/current.json" >/dev/null; then
+              gh release download "$tag" -p "$resource"
+              echo "$expected  $resource" | sha256sum -c -
+            fi
             missing=()
             for file in "${files[@]}"; do
               if jq -e --arg file "$file" 'any(.assets[]; .name == $file)' "$RUNNER_TEMP/current.json" >/dev/null; then
