@@ -77,7 +77,7 @@ npm run build
 | [league-tools-web](https://www.npmjs.com/package/league-tools-web) `3.0.0` | WAD、BIN、BNK、WPK 解析与 Wwise 播放关系求解 |
 | [lol-audio-event-semantics-web](https://www.npmjs.com/package/lol-audio-event-semantics-web) `0.1.0` | 离线事件语义分类与关联对象解析 |
 | [vgmstream-lite](https://www.npmjs.com/package/vgmstream-lite) `0.1.1` | 浏览器端音频流式解码与 WAV 生成 |
-| [riotmanifest](https://www.npmjs.com/package/riotmanifest) `3.1.0` | Riot CDN 清单（RMAN）解析与分片按需读取 |
+| [riotmanifest](https://www.npmjs.com/package/riotmanifest) `3.2.0` | Riot CDN 清单（RMAN）解析与分片按需读取 |
 
 ## 许可证
 
