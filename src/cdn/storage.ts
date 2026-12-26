@@ -43,12 +43,13 @@ function derivedDigest(kind: Derived, key: string, bytes: Uint8Array) {
 
 function connect() {
   return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('lau-cdn-resources', 3);
+    const request = indexedDB.open('lau-cdn-resources', 4);
     let expired = false;
-    const failed = () => {
+    const failed = (event?: Event) => {
       expired = true;
       clearTimeout(timer);
-      reject();
+      if (event?.type === 'error') reject(request.error);
+      else reject(new Error(event ? 'IndexedDB 升级被阻塞' : 'IndexedDB 打开超时'));
     };
     const timer = setTimeout(failed, 2000);
     request.onblocked = request.onerror = failed;
@@ -57,7 +58,8 @@ function connect() {
         for (const name of ['manifest', 'portrait', 'usage']) request.result.createObjectStore(name);
       if (oldVersion < 2)
         for (const name of ['version', 'wad', 'metadata']) request.result.createObjectStore(name);
-      request.result.createObjectStore('listing');
+      if (oldVersion < 3) request.result.createObjectStore('listing');
+      request.result.createObjectStore('versions');
     };
     request.onsuccess = () => {
       clearTimeout(timer);
@@ -83,14 +85,14 @@ function transaction<T>(
     signal.throwIfAborted();
     const tx = db.transaction(stores, mode, { durability: 'relaxed' });
     let result: T;
-    const stop = () => {
+    const stop = (reason?: unknown) => {
       try {
         tx.abort();
       } catch {
         // 浏览器可能已经提交，在下一个事件轮次才派发 complete。
       }
       finish();
-      reject();
+      reject(reason ?? new Error('IndexedDB 事务超时'));
     };
     const timer = setTimeout(stop, 2500);
     const finish = () => {
@@ -104,14 +106,37 @@ function transaction<T>(
     };
     tx.onabort = () => {
       finish();
-      reject();
+      reject(tx.error ?? new Error('IndexedDB 事务中止'));
     };
     try {
       run(tx, (value) => (result = value));
-    } catch {
-      stop();
+    } catch (error) {
+      stop(error);
     }
   });
+}
+
+// 同源版本表与单份清单的版本号分开存放，不参与资源的定期淘汰。
+export async function versionTable(signal: AbortSignal, update?: { text: string; etag: string | null }) {
+  const db = await connect();
+  try {
+    return await transaction<unknown>(
+      db,
+      ['versions'],
+      update ? 'readwrite' : 'readonly',
+      signal,
+      (tx, result) => {
+        const store = tx.objectStore('versions');
+        if (update) store.put(update, revision);
+        else {
+          const request = store.get(revision);
+          request.onsuccess = () => result(request.result);
+        }
+      },
+    );
+  } finally {
+    db.close();
+  }
 }
 
 /** IDB 是经校验的下载副本，不能凭缓存签发来源引用或媒体凭据。 */
