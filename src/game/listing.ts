@@ -90,9 +90,10 @@ export class Listing {
         }
         check();
         const browsing = mode === 'browse' && catalog.remote;
-        const memory = browsing && target.map && !scope.category ? catalog.mapListings : undefined;
+        const memory = catalog.remote && target.map && !scope.category ? catalog.mapListings : undefined;
         const storage = browsing ? catalog.listings?.forScope(catalog, target, ids, scope.category) : undefined;
-        const recent = memory?.get(target.alias);
+        // 重开已签发的位置时只复用本会话完整解析的地图。持久缓存仅用于浏览，原件仍由容器逐项核实。
+        const recent = memory?.get(target.alias, !browsing);
         const saved = recent ?? (await storage?.get(check.signal));
         check();
         if (saved && (saved.events || scope.with_events === false)) {
@@ -110,7 +111,7 @@ export class Listing {
             });
           }
           listing.reused = saved.events;
-          if (!recent && saved.events) memory?.set(target.alias, saved.records, saved.events);
+          if (!recent && saved.events) memory?.set(target.alias, saved.records, saved.events, 'stored');
           if (!saved.events) listing.complete = (signal) => listing.completeEvents(catalog, target, scope, signal);
         } else {
           listing.banks = new Banks(catalog, await catalog.archives(target, check.signal), check);
@@ -329,7 +330,7 @@ export class Listing {
     this.remember = async (rows, signal) => {
       if (warnings.length || this.failed?.size) return;
       if (storage) await storage.put(recordsToSave, rows, signal);
-      if (rememberMap) catalog.mapListings.set(target.alias, recordsToSave, rows);
+      if (rememberMap) catalog.mapListings.set(target.alias, recordsToSave, rows, 'parsed');
       else catalog.links.set(cacheKey, this.directory.tracks, prefetch, rows);
     };
     this.link = async (signal) => {

@@ -88,24 +88,41 @@ export async function* readWindows<T>(
   const ahead = new AbortController();
   const reading = readSignal(signal, ahead.signal);
   function startRead(batch: (typeof batches)[number]) {
-    return prefetchRanges(
-      batch.indices.flatMap((i) => ranges[i]),
-      reading,
-      true,
-    );
+    const ready = batch.prefetch
+      ? prefetchRanges(
+          batch.indices.flatMap((i) => ranges[i]),
+          reading,
+          true,
+        )
+      : undefined;
+    // 后批可能先失败。仍按原顺序交付错误，消费者提前退出也不留下未处理的拒绝。
+    ready?.catch(() => {});
+    return { batch, ready, deferred: false };
   }
-  let pending: Promise<void> | undefined;
+  let pending: ReturnType<typeof startRead> | undefined;
   try {
     for (const [i, batch] of batches.entries()) {
       signal.throwIfAborted();
-      const current = pending ?? (batch.prefetch ? startRead(batch) : undefined);
+      let current = pending ?? startRead(batch);
       const next = batches[i + 1];
-      pending = batch.prefetch && next?.prefetch ? startRead(next) : undefined;
-      // 下一批可能先失败，等轮到它时再按原始错误退出。消费者提前退出也不会留下未处理的拒绝。
-      pending?.catch(() => {});
-      await current;
+      pending = current.batch.prefetch && next?.prefetch ? startRead(next) : undefined;
+      // 仅独立的容器头和片段允许先消费已完成的后批。慢批最多让一次，避免其分片长期等待被逐出。
+      if (rank && !current.deferred && current.ready && pending?.ready && batches[i + 2]?.prefetch) {
+        const nextReady = await Promise.race([
+          current.ready.then(() => false),
+          pending.ready.then(
+            () => true,
+            () => false,
+          ),
+        ]);
+        if (nextReady) {
+          current.deferred = true;
+          [current, pending] = [pending, current];
+        }
+      }
+      await current.ready;
       signal.throwIfAborted();
-      yield batch.indices.map((index) => items[index]);
+      yield current.batch.indices.map((index) => items[index]);
     }
   } finally {
     ahead.abort();

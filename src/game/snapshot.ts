@@ -4,7 +4,8 @@ import { Banks } from './banks';
 import type { Catalog } from './catalog';
 
 export type SavedTrack = { track: RawTrack; name: string; path: string; offset: number };
-type Snapshot = { records: SavedTrack[]; events: RawEvent[]; size: number };
+type Origin = 'parsed' | 'stored';
+type Snapshot = { records: SavedTrack[]; events: RawEvent[]; size: number; origin: Origin };
 
 export function mediaPosition(stamp: string, track: Pick<RawTrack, 'id' | 'source' | 'bytes'>, offset: number) {
   return JSON.stringify([stamp, track.source, track.id, offset, track.bytes]);
@@ -14,8 +15,9 @@ export function mediaPosition(stamp: string, track: Pick<RawTrack, 'id' | 'sourc
 export class MapCache {
   private recent = new Map<string, Snapshot>();
 
-  get(alias: string) {
+  get(alias: string, parsedOnly: boolean) {
     const found = this.recent.get(alias);
+    if (parsedOnly && found?.origin !== 'parsed') return;
     if (found) {
       this.recent.delete(alias);
       this.recent.set(alias, found);
@@ -23,7 +25,7 @@ export class MapCache {
     return found;
   }
 
-  set(alias: string, records: SavedTrack[], events: RawEvent[]) {
+  set(alias: string, records: SavedTrack[], events: RawEvent[], origin: Origin) {
     // 允许常用大地图和另一张地图来回切换，限制累计位置、事件及其关联数。
     const size = records.length + events.reduce((n, row) => n + 1 + row.targets.length, 0);
     const limit = 120_000;
@@ -36,7 +38,7 @@ export class MapCache {
       this.recent.delete(key);
       total -= previous.size;
     }
-    this.recent.set(alias, { records, events, size });
+    this.recent.set(alias, { records, events, size, origin });
   }
 
   clear() {
