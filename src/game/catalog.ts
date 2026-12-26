@@ -1,10 +1,21 @@
-import type { Cancellation, Details, Entry, Language, Opened, RawTrack, TrackScope } from '../../contract/v1';
+import type {
+  Cancellation,
+  ClassicResult,
+  Details,
+  Entry,
+  Language,
+  Opened,
+  RawTrack,
+  TrackScope,
+} from '../../contract/v1';
 import { ReadCache, readSignal } from '../reads';
 import { stopReading } from '../cdn/feedback';
 import type { LcuCache } from '../cdn/assets';
-import { Archives, type Tools } from './archives';
+import { Archives, readInOrder, type Tools } from './archives';
+import { binPath } from './banks';
+import { workSlice } from './work-slice';
 import { champs, maps, type GameFiles } from './files';
-import { mapModes, type MapModes, Names, optional } from './names';
+import { type Hero, mapModes, type MapModes, Names, optional } from './names';
 import { WadPool } from './wad-pool';
 import { EventCache } from './event-cache';
 import { MapCache } from './snapshot';
@@ -12,7 +23,7 @@ import type { ListingStore } from './listing-store';
 import type { BankUnit } from 'league-tools-web';
 
 const assetsRoot = 'plugins/rcp-be-lol-game-data/global/';
-const classicAlias = /^jade_[a-z0-9]+$/i;
+type Classic = ClassicResult['entries'][number];
 export type Target = { alias: string; id?: number; map?: boolean; prime?: { alias: string; id: number } };
 
 export class Catalog {
@@ -25,11 +36,13 @@ export class Catalog {
   readonly mapListings = new MapCache();
   private targets = new Map<string, Target>();
   private heroes = new Map<string, Entry>();
+  private classics = new Map<string, Classic>();
   private classicLabel = '';
   private names?: Names;
   private closed = false;
   private readonly lifetime = new AbortController();
   private readonly numbered = new ReadCache<string, number[]>(16);
+  private readonly classicCandidates = new ReadCache<string, Hero[]>(16);
   source!: Opened;
 
   constructor(
@@ -130,14 +143,10 @@ export class Catalog {
       }
       // 名单没有经典英雄的主款关系。CDN 首屏不逐个下载英雄详情，也不从别名猜关联。
       if (!this.files.remote) {
-        for (const hero of this.names.source.heroes.values()) {
-          const { id, alias } = hero;
-          if (id <= 0 || !classicAlias.test(alias) || !this.heroes.size) continue;
+        for (const hero of this.names.source.classics) {
           check?.();
-          const prime = await this.names.prime(hero, signal).catch(optional);
-          if (!prime || this.heroes.get(prime.alias)?.number !== prime.id) continue;
-          if (this.targets.has(alias)) throw new Error('重复的英雄标识 · ' + alias);
-          this.addClassic(entries, this.names.champion(hero), prime);
+          const entry = await this.classicEntry(hero, signal);
+          if (entry) this.addClassic(entries, entry);
         }
       }
     } else {
@@ -218,38 +227,96 @@ export class Catalog {
     return target;
   }
 
-  private addClassic(entries: Entry[], entry: Entry, prime: { alias: string; id: number }) {
-    const { alias, id } = prime;
-    const target = { alias: entry.id, id: entry.number, prime: { alias, id } };
-    this.targets.set(entry.id, target);
-    entries.push({
+  private async classicEntry(hero: Hero, signal?: AbortSignal): Promise<Classic | undefined> {
+    const known = this.classics.get(hero.alias);
+    if (known) return known;
+    const names = this.names!;
+    const prime = await names.prime(hero, signal).catch(optional);
+    if (!prime || this.heroes.get(prime.alias)?.number !== prime.id) return;
+    const entry = names.champion(hero);
+    return {
       ...entry,
+      group: 'champion',
+      number: hero.id,
       name: entry.name + ' · 经典',
       special: this.classicLabel,
-      prime_id: id,
-      prime_alias: alias,
-    });
+      prime_id: prime.id,
+      prime_alias: prime.alias,
+    };
+  }
+
+  private addClassic(entries: Entry[], entry: Classic) {
+    const known = this.targets.get(entry.id);
+    if (known) return known;
+    const prime = { alias: entry.prime_alias, id: entry.prime_id };
+    const target = { alias: entry.id, id: entry.number, prime };
+    this.targets.set(entry.id, target);
+    this.classics.set(entry.id, entry);
+    entries.push(entry);
     return target;
+  }
+
+  private async candidates(champion: string, heroes: Hero[], signal: AbortSignal) {
+    // 单查只看该普通英雄主包的 BIN 目录。候选可能只有非零款式，不能只查原皮。
+    const files = await this.archive(champs + '/' + champion + '.wad.client', signal);
+    const checkpoint = workSlice(signal);
+    const matches: Hero[] = [];
+    try {
+      for (const hero of heroes) {
+        const pause = checkpoint();
+        if (pause) await pause;
+        for (let skin = 0; skin < 1000; skin++) {
+          if (!files.find(binPath(hero, skin)).length) continue;
+          matches.push(hero);
+          break;
+        }
+      }
+      return matches;
+    } finally {
+      files.close();
+    }
+  }
+
+  async classicChampions(champion: string | undefined, signal: AbortSignal): Promise<ClassicResult> {
+    const result: ClassicResult = { metadata: !!this.names, entries: [], missing: [] };
+    const heroes = this.names?.source.classics;
+    if (!heroes?.length) return result;
+    const candidates = champion
+      ? await this.classicCandidates.get(champion, signal, (shared) => this.candidates(champion, heroes, shared))
+      : heroes;
+    const pending = new AbortController();
+    const reading = readSignal(signal, pending.signal);
+    try {
+      const rows = await readInOrder(true, candidates, (hero) => this.classicEntry(hero, reading));
+      // 网络错误或切源不能发布部分名单。缺件仅保留候选别名，下次仍可重查。
+      reading.throwIfAborted();
+      const missing = new Set<string>();
+      rows.forEach((entry, index) => {
+        if (entry && (!champion || entry.prime_alias === champion)) {
+          this.addClassic(this.source.entries, entry);
+          result.entries.push(entry);
+        } else missing.add(candidates[index].alias);
+      });
+      result.missing = [...missing];
+      return result;
+    } finally {
+      pending.abort();
+    }
   }
 
   async variant(scope: TrackScope & { classic: string }, signal: AbortSignal) {
     const ordinary = this.target(scope);
     const alias = scope.classic;
     const target = this.targets.get(alias);
-    if (target?.prime && target.prime.alias === ordinary.alias && target.prime.id === ordinary.id)
-      return target;
+    if (target?.prime && target.prime.alias === ordinary.alias && target.prime.id === ordinary.id) return target;
     // CDN 只核对调用方明确指定的两侧。摘要只能定位详情，不能用别名或译名推定归属。
-    if (!target && this.remote && this.names && this.heroes.has(ordinary.alias) && classicAlias.test(alias)) {
-      const candidates = [...this.names.source.heroes.values()].filter((h) => h.id > 0 && h.alias === alias);
-      if (candidates.length === 1) {
-        const hero = candidates[0];
-        const prime = await this.names.prime(hero, signal).catch(optional);
-        signal.throwIfAborted();
-        this.validate(scope);
-        // 交付命名也需要已核实条目。只扩充本次来源的内部目录，打开时返回的名单快照保持不变。
-        if (prime && prime.alias === ordinary.alias && prime.id === ordinary.id)
-          return this.targets.get(alias) ?? this.addClassic(this.source.entries, this.names.champion(hero), prime);
-      }
+    if (!target && this.remote && this.heroes.has(ordinary.alias)) {
+      const hero = this.names?.source.classics.find((h) => h.alias === alias);
+      const entry = hero && (await this.classicEntry(hero, signal));
+      signal.throwIfAborted();
+      this.validate(scope);
+      if (entry && entry.prime_alias === ordinary.alias && entry.prime_id === ordinary.id)
+        return this.addClassic(this.source.entries, entry);
     }
     throw new Error('无法核实两种模式的英雄关联。');
   }
@@ -411,6 +478,7 @@ export class Catalog {
     this.assets.clear();
     this.names?.close();
     this.numbered.clear();
+    this.classicCandidates.clear();
     this.mapData.clear();
     this.declarations.clear();
     this.links.clear();

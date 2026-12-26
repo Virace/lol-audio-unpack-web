@@ -46,6 +46,7 @@ export interface CallContext {
 }
 
 export type Feature =
+  | 'lauUpdate'
   | 'browserPreferences'
   | 'readProgress'
   | 'prepareSource'
@@ -72,6 +73,7 @@ export type Feature =
   | 'autoSave'
   | 'sharing'
   | 'family'
+  | 'classicChampions'
   | 'multiSkin'
   | 'lobby'
   | 'items'

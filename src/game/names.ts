@@ -4,7 +4,7 @@ import { UnverifiedAsset } from './archives';
 import type { GameFiles } from './files';
 
 type RecordId = { id: number; contentId?: string };
-type Hero = RecordId & { alias: string; name: string; description: string };
+export type Hero = RecordId & { alias: string; name: string; description: string };
 type MapName = RecordId & { name: string; mapStringId: string };
 type Linked = RecordId & { relatedPrimeItemId?: number; relatedPrimeContentId?: string };
 export type Skin = Linked & {
@@ -29,6 +29,8 @@ export type MapModes = Map<number, Pick<Mode, 'gameModeName' | 'assets'>>;
 type Table = {
   language: string;
   heroes: Map<number, Hero>;
+  classics: Hero[];
+  ambiguous: Set<string>;
   maps: Map<number, MapName>;
   modes?: MapModes;
 };
@@ -116,12 +118,23 @@ export async function mapModes(read: Read, language: string, signal?: AbortSigna
 }
 
 async function table(read: Read, language: string, signal?: AbortSignal): Promise<Table> {
-  const [heroes, maps, modes] = await Promise.all([
-    read<Hero[]>(language, 'champion-summary', signal).then(unique),
+  const [rows, maps, modes] = await Promise.all([
+    read<Hero[]>(language, 'champion-summary', signal),
     read<MapName[]>(language, 'maps', signal).then(unique).catch(optional),
     mapModes(read, language, signal).catch(optional),
   ]);
-  return { language, heroes, maps: maps ?? new Map(), modes };
+  // 保留重号的经典候选供查询报告缺项，不能在去重时把歧义变成无候选。
+  const aliases = new Set<string>();
+  const ambiguous = new Set<string>();
+  const classics: Hero[] = [];
+  for (const row of rows) {
+    if (!(row?.id > 0) || typeof row.alias !== 'string') continue;
+    const alias = row.alias.toLowerCase();
+    if (aliases.has(alias)) ambiguous.add(alias);
+    aliases.add(alias);
+    if (/^jade_[a-z0-9]+$/.test(alias)) classics.push(row);
+  }
+  return { language, heroes: unique(rows), classics, ambiguous, maps: maps ?? new Map(), modes };
 }
 
 const locale = (language: string) => (language === 'default' ? 'en_US' : language);
@@ -217,7 +230,13 @@ export class Names {
       return indexDetails(data, hero);
     };
     if (!this.remote && !art) return load(signal);
-    return this.indexed.get(language + '/' + id, signal, load);
+    return this.indexed.get(
+      language + '/' + id,
+      signal,
+      load,
+      (data) =>
+        language !== this.source.language || !this.source.classics.includes(hero) || !!this.matchPrime(hero, data),
+    );
   }
 
   close() {
@@ -228,12 +247,20 @@ export class Names {
     this.translations.clear();
   }
 
-  async prime(hero: Hero, signal?: AbortSignal) {
-    const data = await this.index(this.source.language, hero.id, signal);
+  private matchPrime(hero: Hero, data: Indexed) {
     if (!hero.contentId || hero.contentId !== data.contentId || data.alias !== hero.alias) return;
     if (data.relatedPrimeItemId === undefined) return;
     const prime = this.source.heroes.get(data.relatedPrimeItemId);
     if (!prime?.contentId || prime.contentId !== data.relatedPrimeContentId) return;
+    if (this.source.ambiguous.has(prime.alias.toLowerCase())) return;
+    return prime;
+  }
+
+  async prime(hero: Hero, signal?: AbortSignal) {
+    if (this.source.heroes.get(hero.id) !== hero || this.source.ambiguous.has(hero.alias.toLowerCase())) return;
+    const data = await this.index(this.source.language, hero.id, signal);
+    const prime = this.matchPrime(hero, data);
+    if (!prime) return;
     this.numbers.set(hero.id, [...data.skins.keys()]);
     return prime;
   }

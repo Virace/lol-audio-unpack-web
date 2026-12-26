@@ -31,6 +31,23 @@ export type Entry = {
   prime_id?: number;
 };
 
+/** 只读已打开的 CDN 来源。单查使用普通英雄的原始别名。 */
+export type ClassicQuery = {
+  scope: { source_ref: string; source_stamp: string; locale: string };
+} & ({ champion: string; all?: never } | { all: true; champion?: never });
+export type ClassicResult = {
+  metadata: boolean;
+  entries: (Entry & {
+    group: 'champion';
+    number: number;
+    special: string;
+    prime_alias: string;
+    prime_id: number;
+  })[];
+  /** 未能核实的候选别名，不能用于选择或交付。 */
+  missing: string[];
+};
+
 export type Client = {
   path: string;
   version: string;

@@ -11,6 +11,8 @@ import type {
   Relations,
   SkinSharing,
   SkinFamily,
+  ClassicQuery,
+  ClassicResult,
   FamilyQuery,
   ItemDirectory,
   Owner,
@@ -63,7 +65,9 @@ import type {
   TaskRecordQuery,
   TaskRecord,
 } from './wire-tasks';
+import type { LauUpdateOperations } from './wire-update';
 
+export type * from './wire-update';
 export type * from './wire-catalog';
 export type * from './wire-settings';
 export type * from './wire-tasks';
@@ -71,7 +75,7 @@ export type Operation<Input, Output> = { input: Input; output: Output };
 export type Empty = Record<string, never>;
 export type Key = { key: string };
 
-export interface Operations<Binary = Uint8Array> {
+export interface Operations<Binary = Uint8Array> extends LauUpdateOperations {
   init: Operation<{ discover?: boolean }, Boot | Moving>;
   profile: Operation<Empty, Profile>;
   'profile-update': Operation<ProfileUpdate, { ok: true; favorite?: StoredFavorite | null }>;
@@ -92,6 +96,7 @@ export interface Operations<Binary = Uint8Array> {
   /** 英雄返回共享关系。旧地图调用没有皮肤，服务返回空对象。 */
   'skin-sharing': Operation<TrackScope, SkinSharing | Empty>;
   'skin-family': Operation<TrackScope & { classic: string }, SkinFamily>;
+  'classic-champions': Operation<ClassicQuery, ClassicResult>;
   'family-media': Operation<FamilyQuery, [Directory & Relations, Directory & Relations]>;
   items: Operation<TrackScope, ItemDirectory>;
   ownership: Operation<TrackScope, Owner[]>;
