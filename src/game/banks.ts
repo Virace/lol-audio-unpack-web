@@ -52,13 +52,10 @@ export class Banks {
     const { locale } = this.catalog.source;
     const localized = path.replace(/^(ASSETS\/Sounds\/Wwise2016\/VO\/)en_US\//i, '$1' + locale + '/');
     if (localized === path) return path;
-    const hits = this.files.find(localized);
-    if (
-      hits.length &&
-      (hits.length !== 1 || !hits[0].name.endsWith('.' + locale + '.wad.client') || this.files.find(path).length)
-    )
+    const hits = [...this.files.find(path), ...this.files.find(localized)];
+    if (hits.length > 1 || (hits.length && !hits[0].name.endsWith('.' + locale + '.wad.client')))
       throw new Error('配音资源来源不唯一 · ' + path);
-    const resolved = hits.length ? localized : path;
+    const resolved = hits[0]?.path ?? path;
     this.voicePaths.set(path, resolved);
     return resolved;
   }
@@ -89,7 +86,7 @@ export class Banks {
           )
         : await read(this.check.signal);
     this.check();
-    if (!this.files.remote || this.catalog.source.locale === 'en_US') return units;
+    if (this.catalog.source.locale === 'en_US') return units;
     return units.map((unit) => ({ ...unit, bankPath: unit.bankPath.map((path) => this.voicePath(path)) }));
   }
 
