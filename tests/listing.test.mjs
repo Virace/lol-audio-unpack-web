@@ -1,25 +1,16 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
-import { after, test } from 'node:test';
+import { test } from 'node:test';
 import { IDBFactory } from 'fake-indexeddb';
-import { createServer } from 'vite';
+import { backend, ctx, vite } from './backend.mjs';
 
-// 沿用项目对 TS 和 WASM 资源的解析，不启动 HTTP 服务。
-const vite = await createServer({
-  configFile: false,
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-});
-after(() => vite.close());
 const { Listing } = await vite.ssrLoadModule('/src/game/listing.ts');
 const { ListingStore } = await vite.ssrLoadModule('/src/game/listing-store.ts');
 const { EventCache } = await vite.ssrLoadModule('/src/game/event-cache.ts');
 const { ReadCache } = await vite.ssrLoadModule('/src/reads.ts');
 const { ResourceStore } = await vite.ssrLoadModule('/src/cdn/storage.ts');
 const { guard } = await vite.ssrLoadModule('/src/game/archives.ts');
-const { createBackend } = await vite.ssrLoadModule('/src/index.ts');
-const { Sources } = await vite.ssrLoadModule('/src/sources.ts');
 globalThis.fetch = async (url) => {
   assert.ok(url.endsWith('/core.wasm'));
   return new Response(readFileSync(new URL(import.meta.resolve('lol-audio-event-semantics-web/core.wasm'))));
@@ -35,13 +26,14 @@ const sfx = 16526306,
   vo = 46459726;
 const base = 'SFX/base_audio.bnk';
 const original = [1, 2, 3, 4];
+const truncated = [0, 2, 3, 4];
 const signal = new AbortController().signal;
 
-// 从跨皮肤引用缩减为一个 VO、一个外部 SFX 和两份副本。只替代文件与格式库，
+// 从跨皮肤引用缩减为一个 VO、一个外部 SFX 和原皮、9、15 号中的副本。只替代文件与格式库，
 // 声明分组、缺失求解、逐件核实、位置签发和再次打开全部走产品实现。
 function fixture({
   remote = true,
-  copies = [original, original],
+  copies = [original, original, original],
   duplicate = false,
   voices = [[localized, voiceWad]],
   listings,
@@ -51,8 +43,8 @@ function fixture({
   const add = (path, name = wad) => origins.set(path, { name, path, entry: { size: 4, pathHash: path } });
   const units = new Map();
   const banks = new Map();
-  const skins = [0, 9, 23];
-  for (const skin of skins) {
+  const skins = [0, 9, 15].slice(0, copies.length).concat(23);
+  for (const [index, skin] of skins.entries()) {
     const bin = 'data/characters/urgot/skins/skin' + skin + '.bin';
     const path = skin === 0 ? base : 'SFX/' + skin + '_audio.bnk';
     add(bin);
@@ -60,7 +52,7 @@ function fixture({
     units.set(bin, { category: 'Urgot', bankPath, events: skin === 23 ? [event] : [] });
     if (skin !== 23) {
       add(path);
-      banks.set(path, { id: sfx, bytes: copies[skin === 0 ? 0 : 1] });
+      banks.set(path, { id: sfx, bytes: copies[index] });
     }
   }
   add('vo_events.bnk', voiceWad);
@@ -165,10 +157,7 @@ function fixture({
 
 test('后端先签发位置再按需加载事件，改选时不接受上次迟到的查询', async (t) => {
   const { catalog } = fixture();
-  t.mock.getter(Sources.prototype, 'catalog', () => catalog);
-  const b = createBackend({ format: 1, revision: 'test', labels: { classic_rift: { zh: '经典' } } });
-  t.after(() => b.close());
-  const ctx = () => ({ signal, language: 'zh', request_id: crypto.randomUUID() });
+  const b = backend(t, catalog);
   const s = { champion: 'Urgot', skin_ids: [23], with_events: false };
   const gate = Promise.withResolvers(),
     started = Promise.withResolvers();
@@ -236,7 +225,9 @@ test('合选已有同一位置，仍给 23 号原名关联音效且不重复签�
 for (const [name, copies, duplicate] of [
   ['同一容器重复编号', [original, original], true],
   ['同号等长不同内容', [original, [1, 2, 3, 5]]],
-  ['损坏副本', [original, [0, 2, 3, 4]]],
+  ['前两份相同而第三份内容冲突', [original, original, [1, 2, 3, 5]]],
+  ['仅第二份损坏', [original, truncated]],
+  ['两份字节相同却均不完整', [truncated, truncated]],
   ['真缺件', [null, null]],
 ]) {
   test(name + '不能借用其他皮肤', async (t) => {
@@ -271,7 +262,26 @@ for (const remote of [false, true]) {
   });
 }
 
-test('旧派生目录不能遮蔽缺失的引用，重算后新会话可直接命中', async (t) => {
+function checkSkin23({ tracks, events, warnings }) {
+  const targets = [
+    [vo, voiceWad + '/' + localized],
+    [sfx, wad + '/' + base],
+  ];
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(
+    tracks.map(({ id, source }) => [id, source]),
+    targets,
+  );
+  for (const track of tracks) assert.deepEqual(track.skins ?? [23], [23]);
+  assert.equal(events.length, 1);
+  const [row] = events;
+  assert.deepEqual([row.name, row.hash, row.skins ?? [23]], [event.name, event.hash, [23]]);
+  assert.deepEqual(row.targets, targets);
+  assert.deepEqual(row.missing_media ?? [], []);
+  assert.deepEqual(row.missing_ids ?? [], []);
+}
+
+test('旧派生目录重算和重开命中均恢复 23 号的引用，切到 9 号只留本款音效', async (t) => {
   globalThis.indexedDB = new IDBFactory();
   const storage = new ResourceStore('example');
   t.after(() => storage.close());
@@ -297,15 +307,23 @@ test('旧派生目录不能遮蔽缺失的引用，重算后新会话可直接�
   const cold = fixture({ listings }),
     warm = fixture({ listings });
   const first = await cold.open(t);
-  assert.deepEqual(
-    first.tracks.map((t) => t.id),
-    [vo, sfx],
-  );
+  checkSkin23(first);
   assert.ok(cold.reads.length);
-  const second = await warm.open(t);
+  const b = backend(t, warm.catalog);
+  const scope = { champion: 'Urgot', skin_ids: [23], with_events: true };
+  const second = await b.media(scope, ctx());
+  checkSkin23(second);
   assert.deepEqual(second.events, first.events);
   assert.notEqual(second.tracks[0].position, first.tracks[0].position);
   assert.deepEqual(warm.reads, []);
+  const changed = await b.media({ ...scope, skin_ids: [9], known_stamp: second.stamp }, ctx());
+  assert.notEqual(changed.stamp, second.stamp);
+  assert.deepEqual(
+    changed.tracks.map(({ id, source, skins }) => [id, source, skins ?? [9]]),
+    [[sfx, wad + '/SFX/9_audio.bnk', [9]]],
+  );
+  assert.deepEqual(changed.events, []);
+  checkSkin23(await b.media({ ...scope, known_stamp: changed.stamp }, ctx()));
 });
 
 test('取消一个订阅不影响同一读取，清空后迟到的结果也不能覆盖新来源', async () => {

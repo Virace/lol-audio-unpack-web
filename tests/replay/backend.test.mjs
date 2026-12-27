@@ -5,7 +5,19 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { IDBFactory } from 'fake-indexeddb';
 import { sha, measure, missing, record, saved, blockRanges, transfers } from './host.mjs';
 import { ctx, open, fromGame, sona, seedLegacy } from './inputs.mjs';
-import { cases, hero, query, checkRelations, checkOriginals, direct, position, sfx, options } from './media.mjs';
+import {
+  cases,
+  kaisa26,
+  urgot24,
+  hero,
+  query,
+  checkRelations,
+  checkOriginals,
+  direct,
+  position,
+  sfx,
+  options,
+} from './media.mjs';
 
 assert.ok(process.env.LAU_RESOURCES, '请用 LAU_RESOURCES 指定配套的完整资源 JSON');
 const data = readFileSync(process.env.LAU_RESOURCES);
@@ -57,8 +69,9 @@ test('空库厄加特 23 号冷查、原件直存、热查、同页换肤和重�
   const hot = await measure('hot.23', () => query(b, { ...s, known_stamp: m.stamp }));
   assert.equal(hot.value.unchanged, true);
   assert.equal(hot.cost.ranges + hot.cost.reads, 0);
-  const next = await measure('switch.24', () => query(b, hero(s, [24])));
-  assert.equal(next.value.tracks.length, 338);
+  const next = await measure('switch.24', () => query(b, { ...hero(s, [24]), known_stamp: m.stamp }));
+  assert.notEqual(next.value.stamp, m.stamp);
+  checkRelations(next.value, urgot24);
   const prior = await measure('return.23', () => query(b, s));
   checkRelations(prior.value, cases[0]);
   assert.equal(prior.cost.reads + prior.cost.ranges, 0);
@@ -155,7 +168,7 @@ test('试听解码、试听后保存与跨会话首次换肤', async (t) => {
     s = hero(await open(b), [24]);
   await b.details(s, ctx());
   const changed = await measure('reopen.24', () => query(b, s));
-  assert.equal(changed.value.tracks.length, 338);
+  checkRelations(changed.value, urgot24);
 });
 
 async function until(ready) {
@@ -251,7 +264,7 @@ test('真实旧库先重算卡莎 26 号和厄加特 23 号，重开两者均命
       await b.details(s, ctx());
       const { value: m, cost } = await measure(phase + '.' + name, () => query(b, s));
       if (name === 'Kaisa') {
-        assert.equal(m.tracks.length, 639);
+        checkRelations(m, kaisa26);
         assert.equal(m.events.length, 256);
         assert.equal(
           m.events.filter((e) => e.missing_ids?.includes(42838284) || e.missing_media?.length).length,

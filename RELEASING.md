@@ -12,7 +12,7 @@ $env:LAU_RESOURCES = 'lau-resources-v1.json 的绝对路径'
 npm run package
 ~~~
 
-[打包脚本](tools/package.mjs) 会完成类型检查、构建、ZIP 压缩与逐文件 SHA-256 校验。指定 `LAU_RESOURCES` 后，还会校验资源大小、摘要与修订号，并调用实际后端验证握手与能力声明；未指定时仅生成后端 ZIP 与清单（不产出资源文件）。
+打包时先检查类型、运行离线测试并构建后端，再由[打包脚本](tools/package.mjs) 生成 ZIP 并逐文件校验 SHA-256。指定 `LAU_RESOURCES` 后，还会校验资源大小、摘要与修订号，并调用实际后端验证握手与能力声明。未指定时仅生成后端 ZIP 与清单（不产出资源文件）。
 
 产物输出在 `release/`：
 

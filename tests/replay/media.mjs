@@ -45,6 +45,21 @@ export const cases = [
   },
 ];
 
+// 从已核实的 0 至 49 号完整关系中单取 24 号。与 23 号共享目标，仍须区分适用范围。
+export const urgot24 = {
+  label: 'Urgot 24',
+  skins: [24],
+  count: 338,
+  links: [203, 1263, '69a6ab88fe08c8facf4f159cdb3813d18e5aebd9b4961057a73d5474d89b20e2'],
+};
+// 由 16.24 卡莎 26 号两组 BIN 声明、播放图和 WPK、BNK 实物目录逐项核对。
+export const kaisa26 = {
+  label: 'Kaisa 26',
+  skins: [26],
+  count: 639,
+  links: [256, 1540, '1633a21f647b7f89c767093fd79d3c4948449b503b894c42cceb7008b4eb5ba8'],
+};
+
 export const sfx = [16526306, 86151865, 124411012, 150681558, 245731839, 249636324, 371592924];
 export const oneHash = '9dfd4ebe2ca34c505d8eb9c4f8fb6e3edc1700151392a8f4892674b0d04fdf42';
 export const hero = ({ source_ref, source_stamp, locale }, skin_ids, champion = 'Urgot') => ({
@@ -85,6 +100,13 @@ const digest = (rows) => sha(JSON.stringify(rows.sort(compare)));
 export function checkRelations(m, c) {
   assert.deepEqual(m.warnings, []);
   assert.equal(m.tracks.length, c.count, c.label);
+  const positions = new Set(m.tracks.map(({ id, source }) => JSON.stringify([id, source])));
+  for (const event of m.events) {
+    for (const target of event.targets) assert.ok(positions.has(JSON.stringify(target)), event.name);
+  }
+  if (c.skins.length === 1) {
+    for (const track of m.tracks) assert.deepEqual(track.skins ?? c.skins, c.skins, c.label);
+  }
   const rows = m.events.flatMap((e) =>
     (e.skins ?? c.skins).map((skin) => [
       skin,
@@ -102,15 +124,17 @@ export function checkRelations(m, c) {
     const path = c.patch === '10.11' ? '/VO/zh_CN/' : '/VO/en_US/';
     assert.ok(vo.every((t) => t.source.includes('Yasuo.zh_CN.wad.client/') && t.source.includes(path)));
   } else {
+    assert.deepEqual(
+      m.events.filter((e) => e.missing_media?.length),
+      [],
+    );
+  }
+  if (c.skins.includes(23)) {
     const hits = rows.filter(([skin, name]) => skin === 23 && name === 'Play_vo_Urgot_FirstEncounter3DAhri');
     assert.equal(hits.length, 1);
     assert.deepEqual(
       hits[0][3].map((x) => x[0]),
       [46459726, ...sfx].sort((a, b) => a - b),
-    );
-    assert.deepEqual(
-      m.events.filter((e) => e.missing_media?.length),
-      [],
     );
   }
 }
