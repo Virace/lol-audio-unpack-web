@@ -1,9 +1,10 @@
 import type { RawEvent, RawTrack } from '../../contract/v1';
+import { digest } from '../cdn/storage';
 import { guard } from './archives';
 import { Banks } from './banks';
 import type { Catalog } from './catalog';
 
-export type SavedTrack = { track: RawTrack; name: string; path: string; offset: number };
+export type SavedTrack = { track: RawTrack; name: string; path: string; offset: number; sha256?: string };
 type Origin = 'parsed' | 'stored';
 type Snapshot = { records: SavedTrack[]; events: RawEvent[]; size: number; origin: Origin };
 
@@ -59,8 +60,17 @@ export async function readSavedTrack(catalog: Catalog, saved: SavedTrack, signal
   try {
     const { records, archive, damaged } = await banks.open(files.unique(path));
     const record = records.find((r) => r.id === track.id && r.offset === offset && r.length === track.bytes);
-    if (!record || damaged.has(offset)) throw new Error('媒体位置已失效，请重新选择。');
-    return await archive.readWem(record);
+    if (
+      !record ||
+      damaged.has(offset) ||
+      (saved.sha256 && archive.files.some((r) => r.id === track.id && r !== record))
+    )
+      throw new Error('媒体位置已失效，请重新选择。');
+    const bytes = await archive.readWem(record);
+    if (saved.sha256 && (await digest(new Uint8Array(bytes))) !== saved.sha256)
+      throw new Error('媒体原件与已核实的副本不一致，请重新选择。');
+    request.throwIfAborted();
+    return bytes;
   } finally {
     banks.close();
   }

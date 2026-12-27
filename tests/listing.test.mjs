@@ -4,6 +4,7 @@ import { gzipSync } from 'node:zlib';
 import { test } from 'node:test';
 import { IDBFactory } from 'fake-indexeddb';
 import { backend, ctx, vite } from './backend.mjs';
+import { freshTab } from './tab.mjs';
 
 const { Listing } = await vite.ssrLoadModule('/src/game/listing.ts');
 const { ListingStore } = await vite.ssrLoadModule('/src/game/listing-store.ts');
@@ -37,20 +38,23 @@ function fixture({
   duplicate = false,
   voices = [[localized, voiceWad]],
   listings,
+  sibling = false,
 } = {}) {
   const origins = new Map();
   const reads = [];
+  const parsed = [];
   const add = (path, name = wad) => origins.set(path, { name, path, entry: { size: 4, pathHash: path } });
   const units = new Map();
   const banks = new Map();
   const skins = [0, 9, 15].slice(0, copies.length).concat(23);
+  if (sibling) skins.push(24);
   for (const [index, skin] of skins.entries()) {
     const bin = 'data/characters/urgot/skins/skin' + skin + '.bin';
     const path = skin === 0 ? base : 'SFX/' + skin + '_audio.bnk';
     add(bin);
-    const bankPath = skin === 23 ? ['vo_events.bnk', voice] : [path];
-    units.set(bin, { category: 'Urgot', bankPath, events: skin === 23 ? [event] : [] });
-    if (skin !== 23) {
+    const bankPath = skin >= 23 ? ['vo_events.bnk', voice] : [path];
+    units.set(bin, { category: 'Urgot', bankPath, events: skin >= 23 ? [event] : [] });
+    if (skin < 23) {
       add(path);
       banks.set(path, { id: sfx, bytes: copies[index] });
     }
@@ -77,7 +81,10 @@ function fixture({
   };
   const tools = {
     events: {
-      parseBin: (path) => ({ complete: true, groups: [{ bankUnits: [units.get(path)] }] }),
+      parseBin(path) {
+        parsed.push(path);
+        return { complete: true, groups: [{ bankUnits: [units.get(path)] }] };
+      },
       graph: () => ({
         addBank() {},
         close() {},
@@ -140,16 +147,19 @@ function fixture({
   };
   return {
     reads,
+    parsed,
+    origins,
     catalog,
-    async open(t, skin_ids = [23], with_events = true) {
+    async open(t, skin_ids = [23], with_events = true, mode = 'browse', request = signal) {
       const listing = await Listing.open(
         catalog,
         target,
         { skin_ids, with_events },
-        guard(signal, () => {}),
+        guard(request, () => {}),
+        mode,
       );
       t.after(() => listing.close());
-      const events = await listing.loadEvents(catalog, target, signal);
+      const events = await listing.loadEvents(catalog, target, request);
       return { listing, events, ...listing.directory };
     },
   };
@@ -345,4 +355,173 @@ test('取消一个订阅不影响同一读取，清空后迟到的结果也不�
   late.resolve(23);
   await assert.rejects(before, { name: 'AbortError' });
   assert.equal(await cache.get('wad', signal, () => assert.fail('丢失新来源')), 32);
+});
+
+function tab(t) {
+  const pins = freshTab(t);
+  const storage = new ResourceStore('example');
+  t.after(() => storage.close());
+  const listings = new ListingStore(storage, 'game', 'lcu', 'res');
+  return { listings, pins, storage, create: (options) => fixture({ listings, sibling: true, ...options }) };
+}
+const allCopies = [base, 'SFX/9_audio.bnk', 'SFX/15_audio.bnk'];
+const fullScan = (f) => f.parsed.some((p) => p.endsWith('/skin9.bin'));
+
+test('同声明换肤不沿用旧选择，同一会话省去已验证的比较，直存仍拒绝原件变动', async (t) => {
+  const first = [...original];
+  const f = tab(t).create({ copies: [first, original, original] });
+  checkSkin23(await f.open(t));
+  assert.deepEqual(f.reads, allCopies);
+  f.reads.length = 0;
+  const { listing, tracks, stamp, events } = await f.open(t, [24], true, 'joint');
+  assert.deepEqual(f.reads, []);
+  assert.deepEqual(
+    tracks.map((x) => x.skins ?? [24]),
+    [[24], [24]],
+  );
+  assert.deepEqual(events[0].targets, [
+    [vo, voiceWad + '/' + localized],
+    [sfx, wad + '/' + base],
+  ]);
+  const clip = listing.locate({ id: sfx, stamp, source: wad + '/' + base });
+  assert.deepEqual([...(await clip.read(signal))], original);
+  first[3]++;
+  await assert.rejects(clip.read(signal), /原件/);
+  assert.deepEqual(f.reads, [base, base]);
+});
+
+test('刷新后按全查范围重读三个副本，第三份等长冲突必须重查并保留缺件', async (t) => {
+  const { create } = tab(t);
+  checkSkin23(await create().open(t));
+  const fresh = create();
+  checkSkin23(await fresh.open(t, [23], true, 'joint'));
+  assert.deepEqual(fresh.reads, allCopies);
+  assert.equal(fullScan(fresh), false);
+  const bad = create({ copies: [original, original, [1, 2, 3, 5]] });
+  const { tracks, events } = await bad.open(t, [23], true, 'joint');
+  assert.equal(fullScan(bad), true);
+  assert.deepEqual(bad.reads, [...allCopies, ...allCopies]);
+  assert.deepEqual(
+    tracks.map((x) => x.id),
+    [vo],
+  );
+  assert.deepEqual(events[0].missing_media, [sfx]);
+});
+
+test('未核持久记录、换清单、改资源或声明及目录均须全查', async (t) => {
+  const { create, storage, pins } = tab(t);
+  const first = create();
+  checkSkin23(await first.open(t));
+  const [[label, pin]] = pins;
+  const key = pin.slice(0, pin.lastIndexOf('/'));
+  const originalValue = (await storage.get('metadata', 'GAME', key, signal)).bytes;
+  const forged = JSON.parse(new TextDecoder().decode(originalValue));
+  forged[0].copies.pop();
+  // 重写派生记录也会重算其自带摘要。仍须与本标签页全查取得的摘要比较。
+  await storage.putDerived('metadata', 'GAME', key, signal, [new TextEncoder().encode(JSON.stringify(forged))]);
+  const invalid = create();
+  checkSkin23(await invalid.open(t, [23], true, 'joint'));
+  assert.equal(fullScan(invalid), true);
+  for (const f of [
+    create({ listings: new ListingStore(storage, 'other', 'lcu', 'res') }),
+    create({ listings: new ListingStore(storage, 'game', 'other', 'res') }),
+    create({ listings: new ListingStore(storage, 'game', 'lcu', 'new') }),
+    create({ listings: new ListingStore(storage, 'game', undefined, 'res') }),
+    create({ remote: false }),
+    create(),
+  ]) {
+    pins.set(label, pin);
+    if (f.catalog.listings === first.catalog.listings && f.catalog.remote)
+      f.origins.get('data/characters/urgot/skins/skin15.bin').entry.checksum = 2n;
+    checkSkin23(await f.open(t, [23], true, 'joint'));
+    assert.equal(fullScan(f), true);
+  }
+  pins.clear();
+  const another = create();
+  checkSkin23(await another.open(t, [23], true, 'joint'));
+  assert.equal(fullScan(another), true);
+});
+
+test('核实最后一个副本时取消不留下可复用结果，重试从原件重查', async (t) => {
+  const { create, pins } = tab(t);
+  const f = create();
+  const ac = new AbortController();
+  const media = f.catalog.tools.media;
+  const inspect = media.inspectWem;
+  media.inspectWem = (bytes) => {
+    if (f.reads.length === 3) ac.abort();
+    return inspect(bytes);
+  };
+  await assert.rejects(f.open(t, [23], true, 'joint', ac.signal), { name: 'AbortError' });
+  assert.equal(pins.size, 0);
+  assert.deepEqual(f.reads, allCopies);
+  media.inspectWem = inspect;
+  f.reads.length = 0;
+  checkSkin23(await f.open(t, [23], true, 'joint'));
+  assert.deepEqual(f.reads, allCopies);
+  assert.equal(pins.size, 1);
+});
+
+test('本地证据逐项限定双清单、解释版本、身份、语言、覆盖及 WAD 条目', async () => {
+  const { selectCandidates } = await vite.ssrLoadModule('/src/game/supplement-proof.ts');
+  const source = 'Urgot.wad.client/' + base;
+  function example() {
+    const scope = {
+      game: { id: 'GAME', sha256: 'G' },
+      lcu: { id: 'LCU', sha256: 'L' },
+      kind: 'ordinary',
+      alias: 'Urgot',
+      championId: 6,
+      locale: 'zh_CN',
+      skin: 23,
+    };
+    const container = {
+      wad: 'Urgot.wad.client',
+      path: base,
+      declaredBy: [0],
+      pathHash: '0000000000000001',
+      entryHash: '0000000000000002',
+      wadOffset: '20',
+      bytes: '120',
+    };
+    const proof = {
+      format: 'supplement-v1',
+      scope,
+      coverage: { skins: [0, 23] },
+      containers: { [source]: container },
+      media: [{ id: sfx, candidates: [{ source, sha256: 'a'.repeat(64), offset: '4', bytes: 4 }] }],
+    };
+    const entry = { type: 0, compressedSize: 120, size: 120, pathHash: 1n, checksum: 2n, offset: 20n };
+    const catalog = {
+      listings: { pair: { game: 'GAME.G', lcu: 'LCU.L' } },
+      source: { locale: 'zh_CN', metadata_locale: 'zh_CN' },
+    };
+    return [
+      proof,
+      { catalog, files: { unique: () => ({ name: wad, entry }) } },
+      { ...target },
+      { skins: [23] },
+      [0, 23],
+      new Map([[sfx, []]]),
+    ];
+  }
+  assert.equal(selectCandidates(...example())[0].copies[0].path, base);
+  for (const change of [
+    ([p]) => (p.format = 'supplement-v0'),
+    ([p]) => (p.scope.game.sha256 = 'other'),
+    ([p]) => (p.scope.lcu.id = 'previous'),
+    ([, b]) => (b.catalog.source.locale = 'en_US'),
+    ([, b]) => (b.catalog.source.metadata_locale = 'en_US'),
+    ([, , t]) => (t.prime = { alias: 'Urgot', id: 6 }),
+    ([, , t]) => t.id++,
+    ([, , , g]) => (g.skins = [24]),
+    ([, , , , ids]) => ids.push(32),
+    ([p]) => p.media[0].id++,
+    ([p]) => (p.containers[source].entryHash = '0000000000000003'),
+    ([p]) => p.containers[source].declaredBy.push(23),
+  ]) {
+    const args = example();
+    change(args);
+    assert.equal(selectCandidates(...args), undefined, String(change));
+  }
 });

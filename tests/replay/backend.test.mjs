@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test, beforeEach, afterEach } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { IDBFactory } from 'fake-indexeddb';
+import { freshTab } from '../tab.mjs';
 import { sha, measure, missing, record, saved, blockRanges, transfers } from './host.mjs';
 import { ctx, open, fromGame, sona, seedLegacy } from './inputs.mjs';
 import {
@@ -28,8 +28,8 @@ function backend(t) {
   t.after(() => b.close());
   return b;
 }
-beforeEach(() => {
-  globalThis.indexedDB = new IDBFactory();
+beforeEach((t) => {
+  freshTab(t);
   missing.length = saved.length = 0;
 });
 afterEach(() => {
@@ -66,12 +66,14 @@ test('空库厄加特 23 号冷查、原件直存、热查、同页换肤和重�
   const first = await measure('direct.23', () => direct(b, item));
   assert.equal(first.value, 15245);
   assert.ok(first.cost.logical >= 15245);
+  assert.ok(first.cost.logical < 426910 && first.cost.ranges === 0, '同会话直存重复核查全部副本');
   const hot = await measure('hot.23', () => query(b, { ...s, known_stamp: m.stamp }));
   assert.equal(hot.value.unchanged, true);
   assert.equal(hot.cost.ranges + hot.cost.reads, 0);
   const next = await measure('switch.24', () => query(b, { ...hero(s, [24]), known_stamp: m.stamp }));
   assert.notEqual(next.value.stamp, m.stamp);
   checkRelations(next.value, urgot24);
+  assert.ok(next.cost.logical < 409777 && next.cost.ranges === 0, '同声明换肤重复核查全部副本');
   const prior = await measure('return.23', () => query(b, s));
   checkRelations(prior.value, cases[0]);
   assert.equal(prior.cost.reads + prior.cost.ranges, 0);
@@ -85,6 +87,10 @@ test('空库厄加特 23 号冷查、原件直存、热查、同页换肤和重�
   const picked = position(scope, restored.value, sfx[0]);
   const after = await measure('reopen.direct', () => direct(again, picked));
   assert.ok(after.cost.logical >= 15245);
+  assert.ok(
+    after.cost.ranges > 0 && after.cost.ranges < 71 && after.cost.bytes < 7695171,
+    '刷新直存未复用核查范围',
+  );
 });
 
 test('原皮冷查、合选已有位置和全选的每条原名关联，保留 32 号真实缺失', async (t) => {
@@ -169,6 +175,10 @@ test('试听解码、试听后保存与跨会话首次换肤', async (t) => {
   await b.details(s, ctx());
   const changed = await measure('reopen.24', () => query(b, s));
   checkRelations(changed.value, urgot24);
+  assert.ok(
+    changed.cost.ranges > 0 && changed.cost.ranges < 72 && changed.cost.bytes < 7676210,
+    '刷新换肤未复用核查范围',
+  );
 });
 
 async function until(ready) {
@@ -228,7 +238,8 @@ test('厄加特 23 号的物理来源、原始声明和换肤后完整交付', a
   assert.ok(copies.every((x) => !x.skins.includes(23)));
   await query(b, hero(o, [0]));
   await assert.rejects(b.deliver(options([{ ...item, scope: hero(o, [0]) }]), ctx()));
-  await measure('zip.23', () => checkOriginals(b, s, m, cases[0]));
+  const { cost } = await measure('zip.23', () => checkOriginals(b, s, m, cases[0]));
+  assert.ok(cost.ranges <= 18 && cost.bytes <= 11637791, '批量交付重复读取了已核的分片');
 });
 
 for (const c of cases.slice(3)) {

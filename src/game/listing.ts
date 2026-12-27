@@ -352,7 +352,7 @@ export class Listing {
       }
       if (requests?.size) {
         try {
-          const extra = await supplements(banks, target, groups, requests, warnings);
+          const extra = await supplements(banks, target, groups, requests, warnings, !!this.failed);
           for (const record of extra) {
             const { track, path } = record;
             const { id, source } = track;

@@ -1,5 +1,5 @@
 import type { RawEvent, RawTrack } from '../../contract/v1';
-import type { ResourceStore } from '../cdn/storage';
+import { digest, type ResourceStore } from '../cdn/storage';
 import { cacheNotice } from '../cdn/feedback';
 import { kind, maxBytes, mediaPath } from './banks';
 import type { Catalog, Target } from './catalog';
@@ -7,10 +7,12 @@ import { champs } from './files';
 import { namingTag, restoreDialogue } from './semantics';
 import { workSlice } from './work-slice';
 import { mediaPosition, type SavedTrack } from './snapshot';
+import type { Fact } from './supplement-proof';
 
 // 媒体位置、预加载及事件解析规则变化时只升级目录。单 GAME 的皮肤序号来自 BIN 路径。
 const listingRevision = 2;
 const skinsRevision = 1;
+const supplementPin = 'lau:last-supplement';
 const maxExpanded = 48 * 1024 ** 2;
 type Stored = {
   tracks: (Omit<RawTrack, 'position'> & { position: number })[];
@@ -128,6 +130,45 @@ export class ListingStore {
     private lcu: string | undefined,
     private resources: string,
   ) {}
+
+  // 仅默认双清单有完整的两侧内容身份。这里不接受来自目录或上传文件的身份。
+  get pair() {
+    return this.lcu ? { game: this.game, lcu: this.lcu } : undefined;
+  }
+
+  // 单独保留最近一次全查的候选范围。标签页只记独立摘要，持久目录及其自带的摘要均不能代替这次全查。
+  async supplementKey(scope: unknown[]) {
+    const data = JSON.stringify([listingRevision, this.resources, this.game, this.lcu, ...scope]);
+    return 'supplement-v1/' + (await digest(new TextEncoder().encode(data)));
+  }
+
+  async candidates(key: string, signal: AbortSignal): Promise<Fact[] | undefined> {
+    try {
+      const pin = sessionStorage.getItem(supplementPin);
+      if (!pin?.startsWith(key + '/')) return;
+      const saved = await this.storage.get('metadata', 'GAME', key, signal);
+      if (!saved || saved.bytes.length > 65536 || pin !== key + '/' + (await digest(saved.bytes))) return;
+      return JSON.parse(new TextDecoder().decode(saved.bytes));
+    } catch {
+      signal.throwIfAborted();
+    }
+  }
+
+  async rememberCandidates(key: string, value: Fact[], signal: AbortSignal) {
+    try {
+      if (!globalThis.sessionStorage || !this.storage.writable) return;
+      const bytes = new TextEncoder().encode(JSON.stringify(value));
+      if (bytes.length > 65536) return;
+      const pin = key + '/' + (await digest(bytes));
+      if (await this.storage.putDerived('metadata', 'GAME', key, signal, [bytes])) {
+        signal.throwIfAborted();
+        sessionStorage.setItem(supplementPin, pin);
+      }
+    } catch {
+      // 隐私模式和配额不足时保留在线完整补查。
+      signal.throwIfAborted();
+    }
+  }
 
   // 单 GAME 模式下，工作台会在请求目录前先查询皮肤。命中时不用重扫英雄 WAD。
   async skins(catalog: Catalog, target: Target, signal: AbortSignal, scan: () => Promise<number[]>) {
