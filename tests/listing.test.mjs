@@ -39,6 +39,7 @@ function fixture({
   voices = [[localized, voiceWad]],
   listings,
   sibling = false,
+  match,
 } = {}) {
   const origins = new Map();
   const reads = [];
@@ -53,6 +54,7 @@ function fixture({
     const path = skin === 0 ? base : 'SFX/' + skin + '_audio.bnk';
     add(bin);
     const bankPath = skin >= 23 ? ['vo_events.bnk', voice] : [path];
+    if (match && skin === 23) bankPath.push(localized + '.wpk');
     units.set(bin, { category: 'Urgot', bankPath, events: skin >= 23 ? [event] : [] });
     if (skin < 23) {
       add(path);
@@ -60,6 +62,7 @@ function fixture({
     }
   }
   add('vo_events.bnk', voiceWad);
+  if (match) add(localized + '.wpk', voiceWad);
   for (const [path, name] of voices) {
     add(path, name);
     banks.set(path, { id: vo, bytes: [5, 6] });
@@ -88,7 +91,7 @@ function fixture({
       graph: () => ({
         addBank() {},
         close() {},
-        prefetch: () => [],
+        prefetch: () => (match ? [{ mediaId: vo }] : []),
         objects: () => [{ kind: 2, sourceId: sfx }],
         resolvePlayback: (_hash, { bank }) => ({
           play: {
@@ -109,6 +112,13 @@ function fixture({
       }),
     },
     media: {
+      matchWem: match,
+      openWpk: () => ({
+        complete: true,
+        files: [{ id: vo, offset: 0, length: 4, filename: vo + '.wem' }],
+        readWem: () => Uint8Array.of(5, 6, 7, 8),
+        close() {},
+      }),
       openBnk({ path }) {
         const { id, bytes } = banks.get(path);
         return {
@@ -219,6 +229,60 @@ test('单选直存重新取原件且不接受过期位置', async (t) => {
   assert.deepEqual(f.reads, [base]);
   assert.throws(() => listing.locate({ ...item, stamp: 'expired' }));
   assert.throws(() => listing.locate({ ...item, source: voiceWad + '/' + base }));
+});
+
+test('同范围带凭据重查时重建受损目录，恢复完整后才可返回未变', async (t) => {
+  const tail = [1, 2, 3, 5];
+  const f = tab(t).create({ copies: [original, original, tail] });
+  const b = backend(t, f.catalog);
+  const scope = { champion: 'Urgot', skin_ids: [23], with_events: true };
+  const bad = await b.media(scope, ctx());
+  assert.deepEqual(bad.events[0].missing_media, [sfx]);
+  assert.ok(bad.warnings.some((w) => w.includes(String(sfx))));
+  tail[3] = 4;
+  const good = await b.media({ ...scope, known_stamp: bad.stamp }, ctx());
+  assert.ok(good.tracks, '残缺目录被当成完整命中');
+  checkSkin23(good);
+  f.reads.length = 0;
+  assert.equal((await b.media({ ...scope, known_stamp: good.stamp }, ctx())).unchanged, true);
+  assert.deepEqual(f.reads, []);
+});
+
+test('允许部分交付时片段匹配失败只拒绝该 BNK，保留 WPK 与独立的跨组原件', async (t) => {
+  const error = Object.assign(new Error('不可读'), {
+    error_code: 'unavailable',
+    readCode: 'network_error',
+    attempts: 3,
+  });
+  let failure = error;
+  const f = fixture({
+    match(id, bytes, packs) {
+      assert.equal(id, vo);
+      assert.equal(bytes.length, 2);
+      assert.equal(packs.size, 1);
+      if (failure) throw failure;
+      return { matches: [vo] };
+    },
+  });
+  const open = () => f.open(t, [23], true, 'partial');
+  const { listing, stamp } = await open();
+  const source = voiceWad + '/' + localized;
+  assert.throws(
+    () => listing.locate({ stamp, id: vo, source }),
+    (e) => e === error,
+  );
+  assert.deepEqual(
+    [...(await listing.locate({ stamp, id: vo, source: source + '.wpk' }).read(signal))],
+    [5, 6, 7, 8],
+  );
+  const good = listing.locate({ stamp, id: sfx, source: wad + '/' + base, preferred: event.name });
+  assert.deepEqual([...(await good.read(signal))], original);
+  failure = Object.assign(new Error('凭据失效'), { error_code: 'expired' });
+  await assert.rejects(open(), (e) => e === failure);
+  failure = new DOMException('取消', 'AbortError');
+  await assert.rejects(open(), (e) => e === failure);
+  failure = undefined;
+  assert.equal((await open()).tracks.find((x) => x.source === source).fragment, true);
 });
 
 test('合选已有同一位置，仍给 23 号原名关联音效且不重复签发', async (t) => {

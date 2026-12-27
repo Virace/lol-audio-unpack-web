@@ -9,6 +9,9 @@ import { fixture, measure, record } from './host.mjs';
 const direct = [0, 0, 34, 49131, 3, 8, 1318797];
 const reopened = [19, 3356096, 62, 467315, 3, 20, 3356039];
 const bounds = {
+  // 重开试听只涉及当前声明、媒体目录、16526306 的三份副本及原件。
+  'reopen.preview': [10, 1380613, 44, 175379, 3, 11, 1380556],
+  'repeat.preview': direct,
   'direct.23': direct,
   'after.preview': direct,
   'switch.24': [0, 0, 28, 31998, 3, 8, 1318797],

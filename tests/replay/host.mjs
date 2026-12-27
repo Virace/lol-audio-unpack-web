@@ -48,6 +48,7 @@ function range(name, span) {
 }
 const native = globalThis.fetch;
 let blocked = false;
+let offline;
 const workers = new Set();
 const trace = (data) => (parentPort ? parentPort.postMessage({ trace: data }) : accept(data));
 function accept(data) {
@@ -57,6 +58,9 @@ function accept(data) {
 export function blockRanges(value) {
   for (const w of workers) w.postMessage({ block: value });
 }
+export function failRange(key) {
+  for (const w of workers) w.postMessage({ offline: key });
+}
 globalThis.fetch = async (url, options = {}) => {
   const u = new URL(url);
   if (u.protocol === 'file:')
@@ -65,6 +69,10 @@ globalThis.fetch = async (url, options = {}) => {
   const name = u.pathname.split('/').at(-1);
   const span = new Headers(options.headers).get('Range')?.slice(6);
   const key = span ? name + '_' + span : name;
+  if (key === offline) {
+    trace({ key, offline: true });
+    throw new TypeError('网络中断');
+  }
   try {
     assert.match(name, /^[A-F0-9]{16}\.(bundle|manifest)$/);
     if (span) assert.match(span, /^\d+-\d+$/);
@@ -102,6 +110,7 @@ if (parentPort) {
   await import(workerData.url);
   parentPort.on('message', (data) => {
     if ('block' in data) blocked = data.block;
+    else if ('offline' in data) offline = data.offline;
     else self.onmessage({ data });
   });
 } else {

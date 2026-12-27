@@ -70,7 +70,7 @@ function restoredReader(catalog: Catalog, target: Target, ids: number[]) {
       target,
       scope,
       guard(signal, () => {}),
-      'joint',
+      { previewId: record.track.id },
     );
     try {
       const { id, source, position } = record.track;
@@ -118,7 +118,7 @@ export class Listing {
     target: Target,
     scope: BrowseScope,
     check: Check,
-    mode: 'browse' | 'joint' | 'partial' = 'browse',
+    mode: 'browse' | 'joint' | 'partial' | { previewId: number } = 'browse',
   ) {
     const listing = new Listing();
     if (mode === 'partial') {
@@ -160,7 +160,15 @@ export class Listing {
           if (!saved.events) listing.complete = (signal) => listing.completeEvents(catalog, target, scope, signal);
         } else {
           listing.banks = new Banks(catalog, await catalog.archives(target, check.signal), check);
-          await listing.browse(listing.banks, target, ids, scope, mode !== 'browse', storage);
+          await listing.browse(
+            listing.banks,
+            target,
+            ids,
+            scope,
+            mode !== 'browse',
+            storage,
+            typeof mode === 'object' ? mode.previewId : undefined,
+          );
         }
       }
       check();
@@ -201,6 +209,7 @@ export class Listing {
     scope: BrowseScope,
     joint: boolean,
     storage?: ListingCache,
+    previewId?: number,
   ) {
     const { category } = scope;
     const { catalog, files, check } = banks;
@@ -312,6 +321,8 @@ export class Listing {
     if (!cached)
       for (const group of groups) scopes.push(await this.prepare(banks, group, loaded, positions, parallel));
     const prefetch = cached?.prefetch ?? scopes.map((scope) => scope.prefetch);
+    // 片段比对只影响该 BNK 的可用性。此时已读齐的声明和容器仍能判定其他编号的缺口。
+    const containersReady = !this.failed?.size;
     const fragments: Fragment[] = [];
     for (const clip of this.clips.values()) {
       const pause = checkpoint();
@@ -392,7 +403,15 @@ export class Listing {
       }
       if (requests?.size) {
         try {
-          const extra = await supplements(banks, target, groups, requests, warnings, this.failedSupplements);
+          const extra = await supplements(
+            banks,
+            target,
+            groups,
+            requests,
+            warnings,
+            this.failedSupplements,
+            previewId,
+          );
           check();
           for (const record of extra) {
             const { track, path } = record;
@@ -424,7 +443,7 @@ export class Listing {
       !target.map &&
       !category &&
       !warnings.length &&
-      !this.failed?.size &&
+      containersReady &&
       (scope.with_events ||
         joint ||
         scopes.some(({ graph, ready, visible }) => mayNeedMedia(graph, ready, visible)))
@@ -434,7 +453,7 @@ export class Listing {
       this.link = async () => rows;
     } else this.link = resolve;
     this.remember = async (rows, signal) => {
-      if (warnings.length || this.failed?.size || this.failedSupplements?.size) return;
+      if (previewId !== undefined || warnings.length || this.failed?.size || this.failedSupplements?.size) return;
       if (storage) await storage.put(recordsToSave, rows, signal);
       if (rememberMap) catalog.mapListings.set(target.alias, recordsToSave, rows, 'parsed');
       else catalog.links.set(cacheKey, this.directory.tracks, prefetch, rows);

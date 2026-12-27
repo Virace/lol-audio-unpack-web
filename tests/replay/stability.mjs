@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { unzipSync } from 'fflate';
-import { saved, sha, record, reads, transfers } from './host.mjs';
+import { saved, sha, record, reads, transfers, failRange, blockRanges } from './host.mjs';
+import { measuredSample } from './costs.mjs';
 import { open, ctx } from './inputs.mjs';
 import { hero, query, direct, position, options, sfx, oneHash } from './media.mjs';
 
@@ -62,16 +63,19 @@ function observe(t) {
       String(read.offset) === '65444490' &&
       Number(read.length) === 15245;
     const batch = state.mode === 'prefetch' && read?.ranges?.some((r) => String(r.offset) === '65427818');
-    if (batch || (base && ['changed', 'unavailable'].includes(state.mode))) {
+    const tail =
+      ['tail', 'both'].includes(state.mode) &&
+      String(read?.offset) === '31053272' &&
+      Number(read.length) === 16657;
+    if (batch || tail || (base && ['changed', 'unavailable', 'both'].includes(state.mode))) {
       const mode = state.mode;
       const change = (data) => {
         if (data.id !== command.id || !('value' in data)) return;
         this.worker.off('message', change);
-        if (!batch) assert.equal(sha(data.value), oneHash);
+        if (!batch) assert.equal(sha(data.value), tail ? secondHash : oneHash);
         state.changed++;
-        if (mode === 'changed') data.value[15244] ^= 1;
-        if (mode !== 'changed')
-          Object.assign(data, { error: 'unavailable', detail: { readCode: 'network_error', attempts: 2 } });
+        if (tail || mode === 'changed' || mode === 'both') data.value[data.value.length - 1] ^= 1;
+        else Object.assign(data, { error: 'unavailable', detail: { readCode: 'network_error', attempts: 2 } });
       };
       this.worker.prependListener('message', change);
     }
@@ -105,7 +109,122 @@ async function play(session, obs, label) {
   return { phase, error };
 }
 
+const secondHash = 'ccd24084d615a31da4cb0c64375a81a7736d0989ec1008cfc933682efe87e468';
+
 export function stabilityTests(backend) {
+  test('重开试听只复核当前目标的全部副本，换到第二件仍能发现第三份冲突', async (t) => {
+    const obs = observe(t);
+    const first = backend(t);
+    await select(first);
+    first.close();
+    const b = backend(t);
+    const [one, two] = await select(b);
+    async function listen(item, label) {
+      const session = b.openPreview({ item }, ctx());
+      try {
+        return await play(session, obs, label);
+      } finally {
+        session.release();
+      }
+    }
+    const start = reads.length;
+    for (const label of ['reopen.preview', 'repeat.preview']) {
+      const { value } = await measuredSample(label, () => listen(one, label + '.audio'));
+      assert.equal(value.phase, 'playing');
+      assert.deepEqual(obs.decoder, [oneHash]);
+      assert.ok(obs.blocks.some((x) => x.nonzero));
+    }
+    const copies = reads
+      .slice(start)
+      .filter((x) => Number(x.length) === 15245)
+      .map((x) => Number(x.offset));
+    for (const offset of [65444490, 23237680, 30959528]) assert.ok(copies.includes(offset));
+    obs.mode = 'tail';
+    assert.equal((await listen(two, 'second.conflict')).phase, 'failed');
+    assert.deepEqual(obs.decoder, []);
+    assert.ok(obs.changed >= 2, '第三份冲突没有回全查');
+    obs.mode = 'both';
+    assert.equal((await listen(one, 'combined.conflict')).phase, 'failed');
+    assert.deepEqual(obs.decoder, []);
+    obs.mode = 'original';
+    assert.equal((await listen(two, 'second.retry')).phase, 'playing');
+    assert.deepEqual(obs.decoder, [secondHash]);
+  });
+
+  test('重开试听复核期间换源撤销旧位置，不能继续解码或直存', async (t) => {
+    const obs = observe(t);
+    const first = backend(t);
+    await select(first);
+    first.close();
+    const b = backend(t);
+    const [item] = await select(b);
+    const start = transfers.length;
+    blockRanges(true);
+    const session = b.openPreview({ item }, ctx());
+    try {
+      const pending = session.play();
+      await until(() => transfers.slice(start).some((r) => r.blocked));
+      await open(b, '10.11');
+      await pending;
+      assert.deepEqual(obs.decoder, []);
+      assert.throws(() => b.openPreview({ item }, ctx()));
+      await assert.rejects(b.deliver(options([item]), ctx()));
+      record('preview.revoked', transfers.slice(start));
+    } finally {
+      blockRanges(false);
+      session.release();
+    }
+  });
+
+  test('实样残缺目录在来源恢复后能带旧凭据重查', async (t) => {
+    const obs = observe(t);
+    const b = backend(t);
+    const s = hero(await open(b), [23]);
+    obs.mode = 'tail';
+    const m = await query(b, s);
+    assert.ok(obs.changed);
+    assert.equal(m.tracks.length, 337);
+    assert.ok(m.events.some((e) => e.missing_media?.includes(sfx[1])));
+    assert.ok(m.warnings.some((w) => w.includes(String(sfx[1]))));
+    obs.mode = 'original';
+    const current = await query(b, { ...s, known_stamp: m.stamp });
+    assert.equal(current.tracks?.length, 338);
+    assert.equal(current.events.filter((e) => e.targets.some(([id]) => id === sfx[1])).length, 127);
+    assert.equal((await query(b, { ...s, known_stamp: current.stamp })).unchanged, true);
+    assert.equal((await query(b, s)).tracks.length, 338);
+  });
+
+  test('一个物理分片耗尽重试后独立补位仍可交付，事件副本不重复准备', async (t) => {
+    const first = backend(t);
+    await select(first);
+    first.close();
+    const b = backend(t);
+    const [good, bad] = await select(b);
+    const key = 'CB4F67FD691A24EB.bundle_4823256-4903341';
+    const start = transfers.length;
+    failRange(key);
+    const result = await b.deliver(
+      { ...options([bad, good]), organized: true, group_event: true, zip: true, allowPartial: true },
+      ctx(),
+    );
+    failRange();
+    const attempts = transfers.slice(start).filter((x) => x.offline);
+    record('offline.partial', { result, attempts });
+    assert.deepEqual(
+      attempts.map((x) => x.key),
+      [key, key, key],
+    );
+    assert.equal(result.failures[0].id, bad.id);
+    assert.equal(result.failures[0].error_code, 'network_error');
+    assert.equal(result.failures[0].attempts, 3);
+    assert.equal(result.succeeded, 127);
+    const files = unzipSync(new Uint8Array(await saved.pop().arrayBuffer()));
+    const goodFiles = Object.entries(files).filter(([name]) => name.endsWith('.wem'));
+    assert.equal(goodFiles.length, 127);
+    assert.ok(goodFiles.every(([, bytes]) => sha(bytes) === oneHash));
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(files[result.report])).failures, result.failures);
+    assert.equal(await direct(b, bad, secondHash), 16657);
+  });
   test('合并预取失败后按实际容器核实，保留可读补位原件', async (t) => {
     const obs = observe(t);
     const b = backend(t);

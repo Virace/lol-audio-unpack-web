@@ -22,7 +22,8 @@ export function mayNeedMedia(graph: EventGraph, ready: Set<string>, visible: Loc
 
 type Candidate = { archive: MediaArchive; record: MediaRecord; name: string; path: string };
 
-const recent = new WeakMap<Catalog, { key: string; facts: Fact[] }>();
+type Verified = { key: string; facts: Fact[]; checked: Set<number> };
+const recent = new WeakMap<Catalog, Verified>();
 
 async function reuseKey(banks: Banks, target: Target, ids: number[], group: Group, requests: MissingMedia) {
   const { catalog, files } = banks;
@@ -146,7 +147,7 @@ function issue(
 }
 
 // 不从上次目录恢复事件、凭据或首选皮肤。所有候选都须在当前容器中唯一命中。
-async function verify(banks: Banks, requests: MissingMedia, facts: Fact[], sameSession: boolean, failed?: Failed) {
+async function verify(banks: Banks, requests: MissingMedia, facts: Fact[], checked: Set<number>, failed?: Failed) {
   if (facts.length !== requests.size) return;
   const byId = new Map(facts.map((fact) => [fact.id, fact]));
   const paths = [...new Set(facts.flatMap((fact) => fact.copies.map((copy) => copy.path)))];
@@ -162,7 +163,7 @@ async function verify(banks: Banks, requests: MissingMedia, facts: Fact[], sameS
     const current = describe(banks, copies);
     if (JSON.stringify(current) !== JSON.stringify(fact.copies)) return;
     // 只有同一不可变清单会话已经逐件比较过，才省去重复比较。刷新后必须再读所有副本。
-    if (!sameSession || failed) {
+    if (!checked.has(id) || failed) {
       const bytes = await compare(banks, copies, id, failed);
       banks.check();
       if (failed?.has(id)) continue;
@@ -185,6 +186,7 @@ export async function supplements(
   requests: MissingMedia,
   warnings: string[],
   failed?: Failed,
+  previewId?: number,
 ) {
   const { catalog, check } = banks;
   const selected = new Set(groups.flatMap((group) => group.skins));
@@ -213,11 +215,19 @@ export async function supplements(
           : await store.candidates(key, check.signal);
       check();
       if (facts) {
-        // 允许部分成功的批量交付先核实全部副本，避免后段原件在长批次中被逐片挤出缓存。
-        const result = await verify(banks, requests, facts, sameSession, failed);
+        // 先用完整声明和所有缺口验证资格。仅恢复目录中的一次试听可缩小到该编号的全部候选。
+        // 允许部分成功的批量交付仍核实全部副本，避免后段原件在长批次中被逐片挤出缓存。
+        const refs = previewId !== undefined && requests.get(previewId);
+        const needed = refs ? new Map([[previewId, refs]]) : requests;
+        const subset = refs ? facts.filter((fact) => fact.id === previewId) : facts;
+        const checked = sameSession ? memory.checked : new Set<number>();
+        const result = await verify(banks, needed, subset, checked, failed);
         check();
         if (result) {
-          if (!failed?.size) recent.set(catalog, { key, facts });
+          if (!failed?.size) {
+            for (const id of needed.keys()) checked.add(id);
+            recent.set(catalog, { key, facts, checked });
+          }
           return result;
         }
         console.debug('补查候选与当前容器或原件不符，重新核查全部声明。');
@@ -263,7 +273,7 @@ export async function supplements(
   if (key && store && !warnings.length && facts.length === requests.size) {
     if (import.meta.env.MODE !== 'supplement') await store.rememberCandidates(key, facts, check.signal);
     check();
-    recent.set(catalog, { key, facts });
+    recent.set(catalog, { key, facts, checked: new Set(requests.keys()) });
   }
   return result;
 }
