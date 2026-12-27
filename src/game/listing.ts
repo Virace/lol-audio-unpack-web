@@ -6,7 +6,7 @@ import { matchFragments, type Fragment } from './fragments';
 import { mediaPosition, readSavedTrack, type SavedTrack } from './snapshot';
 import type { ListingCache } from './listing-store';
 import { cacheNotice } from '../cdn/feedback';
-import { Banks, claims, kind, maxBytes, mediaPath, pathsOf, skinIds, sorted, type Group } from './banks';
+import { Banks, claims, inspect, kind, maxBytes, mediaPath, pathsOf, skinIds, sorted, type Group } from './banks';
 import { eventBank, linkedBanks, relations, type Locations } from './events';
 import { workSlice } from './work-slice';
 import { groupAudio, markOrdinary } from './sharing';
@@ -48,9 +48,45 @@ function unavailable(error: unknown): error is Error {
   return error instanceof Error && 'error_code' in error && error.error_code === 'unavailable';
 }
 
+// 持久目录没有可独立信任的补位标记或原件摘要。首次读取时用当前 BIN 区分本组和跨组位置。
+function restoredReader(catalog: Catalog, target: Target, ids: number[]) {
+  const declared = new ReadCache<true, Set<string>>(1);
+  const scope = { skin_ids: ids };
+  return async (record: SavedTrack, request?: AbortSignal) => {
+    const signal = catalog.signal(request ?? new AbortController().signal);
+    const paths = await declared.get(true, signal, (shared) =>
+      inspect(
+        catalog,
+        target,
+        guard(shared, () => {}),
+        async (banks) => pathsOf((await banks.groups(target, ids)).flatMap((group) => group.units)),
+      ),
+    );
+    signal.throwIfAborted();
+    if (paths.has(record.path)) return readSavedTrack(catalog, record, signal);
+    // 补位件与直存共用重开路径，按当前声明和缺口核实副本，不能从缓存中的路径猜首选。
+    const fresh = await Listing.open(
+      catalog,
+      target,
+      scope,
+      guard(signal, () => {}),
+      { previewId: record.track.id },
+    );
+    try {
+      const { id, source, position } = record.track;
+      const clip = fresh.locate({ scope, stamp: fresh.directory.stamp, id, source });
+      if (clip.track.position !== position) throw new Error('媒体位置已失效，请重新选择。');
+      return await clip.read(signal);
+    } finally {
+      fresh.close();
+    }
+  };
+}
+
 export class Listing {
   // 只在部分交付重开已签发的目录时使用。普通浏览不能签发残缺的新凭据。
   private failed?: Map<string, Error>;
+  private failedSupplements?: Map<number, Error>;
   private clips = new Map<string, Clip>();
   private banks?: Banks;
   private graphs: EventGraph[] = [];
@@ -69,11 +105,11 @@ export class Listing {
     this.directory.tracks.push(clip.track);
   }
 
-  private addSaved(catalog: Catalog, record: SavedTrack) {
+  private addSaved(catalog: Catalog, record: SavedTrack, restored?: ReturnType<typeof restoredReader>) {
     this.add({
       track: record.track,
       verify: () => catalog.verify(record.name),
-      read: (signal) => readSavedTrack(catalog, record, signal),
+      read: (signal) => (restored ? restored(record, signal) : readSavedTrack(catalog, record, signal)),
     });
   }
 
@@ -82,10 +118,13 @@ export class Listing {
     target: Target,
     scope: BrowseScope,
     check: Check,
-    mode: 'browse' | 'joint' | 'partial' = 'browse',
+    mode: 'browse' | 'joint' | 'partial' | { previewId: number } = 'browse',
   ) {
     const listing = new Listing();
-    if (mode === 'partial') listing.failed = new Map();
+    if (mode === 'partial') {
+      listing.failed = new Map();
+      listing.failedSupplements = new Map();
+    }
     try {
       if (scope.lobby) {
         for (const clip of await catalog.lobby(target, listing.directory.warnings!, check.signal))
@@ -110,17 +149,26 @@ export class Listing {
           check();
           cacheNotice(check.signal, 'GAME', recent ? undefined : 'persistent');
           const checkpoint = workSlice(check.signal);
+          const restored = !target.map && !scope.category ? restoredReader(catalog, target, ids) : undefined;
           for (const record of saved.records) {
             const pause = checkpoint();
             if (pause) await pause;
-            listing.addSaved(catalog, record);
+            listing.addSaved(catalog, record, restored);
           }
           listing.reused = saved.events;
           if (!recent && saved.events) memory?.set(target.alias, saved.records, saved.events, 'stored');
           if (!saved.events) listing.complete = (signal) => listing.completeEvents(catalog, target, scope, signal);
         } else {
           listing.banks = new Banks(catalog, await catalog.archives(target, check.signal), check);
-          await listing.browse(listing.banks, target, ids, scope, mode !== 'browse', storage);
+          await listing.browse(
+            listing.banks,
+            target,
+            ids,
+            scope,
+            mode !== 'browse',
+            storage,
+            typeof mode === 'object' ? mode.previewId : undefined,
+          );
         }
       }
       check();
@@ -161,6 +209,7 @@ export class Listing {
     scope: BrowseScope,
     joint: boolean,
     storage?: ListingCache,
+    previewId?: number,
   ) {
     const { category } = scope;
     const { catalog, files, check } = banks;
@@ -272,6 +321,8 @@ export class Listing {
     if (!cached)
       for (const group of groups) scopes.push(await this.prepare(banks, group, loaded, positions, parallel));
     const prefetch = cached?.prefetch ?? scopes.map((scope) => scope.prefetch);
+    // 片段比对只影响该 BNK 的可用性。此时已读齐的声明和容器仍能判定其他编号的缺口。
+    const containersReady = !this.failed?.size;
     const fragments: Fragment[] = [];
     for (const clip of this.clips.values()) {
       const pause = checkpoint();
@@ -352,7 +403,16 @@ export class Listing {
       }
       if (requests?.size) {
         try {
-          const extra = await supplements(banks, target, groups, requests, warnings);
+          const extra = await supplements(
+            banks,
+            target,
+            groups,
+            requests,
+            warnings,
+            this.failedSupplements,
+            previewId,
+          );
+          check();
           for (const record of extra) {
             const { track, path } = record;
             const { id, source } = track;
@@ -383,7 +443,7 @@ export class Listing {
       !target.map &&
       !category &&
       !warnings.length &&
-      !this.failed?.size &&
+      containersReady &&
       (scope.with_events ||
         joint ||
         scopes.some(({ graph, ready, visible }) => mayNeedMedia(graph, ready, visible)))
@@ -393,7 +453,7 @@ export class Listing {
       this.link = async () => rows;
     } else this.link = resolve;
     this.remember = async (rows, signal) => {
-      if (warnings.length || this.failed?.size) return;
+      if (previewId !== undefined || warnings.length || this.failed?.size || this.failedSupplements?.size) return;
       if (storage) await storage.put(recordsToSave, rows, signal);
       if (rememberMap) catalog.mapListings.set(target.alias, recordsToSave, rows, 'parsed');
       else catalog.links.set(cacheKey, this.directory.tracks, prefetch, rows);
@@ -538,6 +598,8 @@ export class Listing {
     const failure = this.failed?.get(position) ?? this.failed?.get(item.source);
     if (failure) throw failure;
     const clip = this.clips.get(position);
+    const failed = !clip && this.failedSupplements?.get(item.id);
+    if (failed) throw failed;
     if (
       !clip ||
       clip.track.issue ||
@@ -571,5 +633,6 @@ export class Listing {
     this.byPosition = undefined;
     this.clips.clear();
     this.failed?.clear();
+    this.failedSupplements?.clear();
   }
 }

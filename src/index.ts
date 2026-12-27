@@ -265,6 +265,7 @@ export function createBackend(resources: Resources): Backend {
         previous?.key === key &&
         previous.listing &&
         scope.known_stamp === previous.listing.directory.stamp &&
+        !previous.listing.directory.warnings?.length &&
         (!scope.with_events || previous.listing.directory.events)
       ) {
         if (client.remote) cacheNotice(ctx.signal, scope.lobby ? 'LCU' : 'GAME');

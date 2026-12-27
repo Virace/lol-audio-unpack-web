@@ -18,8 +18,10 @@ function byFile(ranges: WindowRange[]) {
 const spans = (ranges: WindowRange[]): Span[] => ranges.map(({ offset, length }) => ({ offset, length }));
 
 export async function prefetchRanges(ranges: WindowRange[], signal: AbortSignal, single = false) {
+  signal.throwIfAborted();
   await Promise.all(
     [...byFile(ranges)].map(async ([input, group]) => {
+      signal.throwIfAborted();
       if (single || group.length > 1) await input.prefetch?.(spans(group), signal);
     }),
   );
@@ -38,13 +40,16 @@ export async function* readWindows<T>(
   const groups = byFile(ranges.flat().filter((r) => r.length <= prefetchBudget));
   await Promise.all(
     [...groups].map(async ([input, group]) => {
+      signal.throwIfAborted();
       if (!input.plan) return;
       for (const r of group) chunks.set(r, []);
       const costs = await input.plan(spans(group), signal);
+      signal.throwIfAborted();
       for (const part of costs) chunks.get(group[part.request])!.push(part);
     }),
   );
 
+  signal.throwIfAborted();
   // 只有互相独立的读才能重排。让相邻的物理分片落在同一次 prefetch 中，由绑定去重、合并及校验。
   const order = items.map((_, i) => i);
   if (rank) {
@@ -88,6 +93,7 @@ export async function* readWindows<T>(
   const ahead = new AbortController();
   const reading = readSignal(signal, ahead.signal);
   function startRead(batch: (typeof batches)[number]) {
+    reading.throwIfAborted();
     const ready = batch.prefetch
       ? prefetchRanges(
           batch.indices.flatMap((i) => ranges[i]),

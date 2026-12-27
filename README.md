@@ -62,8 +62,9 @@ npm ci
 npm run build
 ~~~
 
-- `npm run check` 适合单独检查 TypeScript 类型。完整构建已包含这一步。
-- `npm run build`：类型检查、构建 `dist/` 并生成第三方许可声明 `dist/NOTICE.txt`。
+- `npm run check` 先检查 TypeScript 类型，再运行 `npm test`。离线测试覆盖媒体查询、关联、位置读取、经典身份与范围、取消和缓存升级，无需游戏文件。
+- 核对真实版本、逐件导出和分片成本时，按[实样回放说明](tests/replay/README.md)准备外部输入后运行 `npm run test:media`。
+- `npm run build` 执行 `npm run check`、构建 `dist/` 并生成第三方许可声明 `dist/NOTICE.txt`。
 - `npm run package`：生成可发布的后端 ZIP 与清单，详见 [发行说明](RELEASING.md)。
 
 本地环境也可使用 `aube`（共用同一份 `package-lock.json`），同一目录请保持使用同一种包管理器。

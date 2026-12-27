@@ -4,7 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "tsc --noEmit",
+    "test": "node --test tests/listing.test.mjs tests/classic.test.mjs",
+    "test:media": "npm run build && node --test tests/replay/backend.test.mjs",
+    "test:supplement": "node --test tests/replay/supplement.test.mjs",
+    "check": "tsc --noEmit && npm test",
     "build": "npm run check && vite build && node tools/notices.mjs",
     "package": "npm run build && node tools/package.mjs"
   },
@@ -17,6 +20,7 @@
     "zstddec": "0.3.4"
   },
   "devDependencies": {
+    "fake-indexeddb": "6.2.4",
     "prettier": "3.10.3",
     "typescript": "7.0.2",
     "vite": "8.4.4"

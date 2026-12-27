@@ -188,6 +188,7 @@ export class ResourceStore {
       }),
     );
     signal.throwIfAborted();
+    if (item && kind === 'listing' && item.time + age < Date.now()) console.debug('媒体目录已过期，重新解析。');
     if (
       !item ||
       item.key !== key ||
@@ -201,8 +202,12 @@ export class ResourceStore {
       return;
     try {
       const bytes = new Uint8Array(item.content instanceof Blob ? await item.content.arrayBuffer() : item.content);
+      signal.throwIfAborted();
       const hash = kind === 'manifest' || kind === 'portrait' ? digest(bytes) : derivedDigest(kind, key, bytes);
-      if ((await hash) !== item.digest) return;
+      if ((await hash) !== item.digest) {
+        if (kind === 'listing') console.debug('媒体目录缓存摘要不符，重新解析。');
+        return;
+      }
       signal.throwIfAborted();
       return { bytes, digest: item.digest };
     } catch {
