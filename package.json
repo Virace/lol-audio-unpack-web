@@ -1,6 +1,6 @@
 {
   "name": "lol-audio-unpack-web",
-  "version": "0.0.1-pre.2",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
