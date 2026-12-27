@@ -61,6 +61,7 @@ export async function relations(
   supplement: boolean,
   linked: ReturnType<typeof linkedBanks>,
   signal: AbortSignal,
+  missing?: (id: number, row: RawEvent) => void,
 ) {
   signal.throwIfAborted();
   const checkpoint = workSlice(signal);
@@ -132,8 +133,19 @@ export async function relations(
           const { track } = visible[0];
           if (track.bytes && !track.issue && !track.fragment) found.push(visible[0]);
         }
-        if (!found.length) (row.missing_media ??= []).push(id);
-        else for (const hit of found) row.targets.push([id, hit.track.source]);
+        if (!found.length) {
+          (row.missing_media ??= []).push(id);
+          // 本组有同号位置但来源未决时，不能借另一款的副本消除歧义。
+          if (
+            supplement &&
+            !visible.length &&
+            paths.size &&
+            play.status === 'complete' &&
+            !play.ambiguousBanks.length &&
+            !play.missingBanks.length
+          )
+            missing?.(id, row);
+        } else for (const hit of found) row.targets.push([id, hit.track.source]);
       }
     }
   }

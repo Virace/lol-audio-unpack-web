@@ -419,7 +419,11 @@ export function createBackend(resources: Resources): Backend {
         const { client, verify } = request(scope, ctx);
         const target = client.target(scope);
         if (target.map || scope.lobby || !target.id) return [];
-        return inspect(client, target, verify, (banks) => ownership(banks, target, skinIds(scope.skin_ids)));
+        const slot = active.get(slotId(target));
+        const tracks = slot?.key === scopeKey(scope) ? slot.listing?.directory.tracks : undefined;
+        return inspect(client, target, verify, (banks) =>
+          ownership(banks, target, skinIds(scope.skin_ids), tracks),
+        );
       },
       async locate({ scope, id }, ctx) {
         const { client, verify } = request(scope, ctx);

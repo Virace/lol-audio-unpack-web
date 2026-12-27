@@ -13,6 +13,7 @@ import { groupAudio, markOrdinary } from './sharing';
 import { annotate } from './semantics';
 import { ReadCache } from '../reads';
 import type { Prefetch } from './event-cache';
+import { linkSupplement, mayNeedMedia, supplements, type MissingMedia } from './supplements';
 
 type Clip = { track: RawTrack; verify: () => Promise<void>; read: (signal?: AbortSignal) => Promise<Uint8Array> };
 type BrowseScope = TrackScope & { with_events?: boolean };
@@ -68,6 +69,14 @@ export class Listing {
     this.directory.tracks.push(clip.track);
   }
 
+  private addSaved(catalog: Catalog, record: SavedTrack) {
+    this.add({
+      track: record.track,
+      verify: () => catalog.verify(record.name),
+      read: (signal) => readSavedTrack(catalog, record, signal),
+    });
+  }
+
   static async open(
     catalog: Catalog,
     target: Target,
@@ -104,11 +113,7 @@ export class Listing {
           for (const record of saved.records) {
             const pause = checkpoint();
             if (pause) await pause;
-            listing.add({
-              track: record.track,
-              verify: () => catalog.verify(record.name),
-              read: (signal) => readSavedTrack(catalog, record, signal),
-            });
+            listing.addSaved(catalog, record);
           }
           listing.reused = saved.events;
           if (!recent && saved.events) memory?.set(target.alias, saved.records, saved.events, 'stored');
@@ -319,21 +324,12 @@ export class Listing {
         banks.releaseExcept(new Set([...archives.values()].flat()));
       }
     }
-    if (storage && !warnings.length && (scope.with_events === false || cached)) {
-      await storage.put(recordsToSave, cached?.rows, check.signal);
-      check();
-    }
     if (cached) {
+      await storage?.put(recordsToSave, cached.rows, check.signal);
       this.reused = cached.rows;
       return;
     }
-    this.remember = async (rows, signal) => {
-      if (warnings.length || this.failed?.size) return;
-      if (storage) await storage.put(recordsToSave, rows, signal);
-      if (rememberMap) catalog.mapListings.set(target.alias, recordsToSave, rows, 'parsed');
-      else catalog.links.set(cacheKey, this.directory.tracks, prefetch, rows);
-    };
-    this.link = async (signal) => {
+    const resolve = async (signal: AbortSignal, requests?: MissingMedia) => {
       const results = [];
       for (const { group, graph, ready, visible, linked } of scopes) {
         const rows = await relations(
@@ -345,13 +341,65 @@ export class Listing {
           !target.map && !warnings.length,
           linked,
           signal,
+          requests &&
+            ((id, row) => {
+              const refs = requests.get(id) ?? [];
+              refs.push({ row, skins: group.skins });
+              requests.set(id, refs);
+            }),
         );
         results.push({ skins: group.skins, rows });
+      }
+      if (requests?.size) {
+        try {
+          const extra = await supplements(banks, target, groups, requests, warnings);
+          for (const record of extra) {
+            const { track, path } = record;
+            const { id, source } = track;
+            const existing = this.clips.get(key(id, source));
+            if (existing) {
+              if (existing.track.issue || existing.track.fragment) continue;
+              if (existing.track.skins) existing.track.skins = sorted([...existing.track.skins, ...track.skins!]);
+            } else {
+              if (basePaths.has(path.toLowerCase())) track.base = true;
+              this.addSaved(catalog, record);
+              if (storage) recordsToSave.push(record);
+            }
+            linkSupplement(requests.get(id)!, id, source);
+          }
+        } catch (error) {
+          check();
+          if (!this.failed || !unavailable(error)) checkRead(check, error);
+          warnings.push('无法核实其他皮肤的播放引用 · ' + (error as Error).message);
+        } finally {
+          banks.releaseExcept(new Set([...archives.values()].flat()));
+        }
       }
       const rows = ids.length > 1 ? mergeEvents(results) : results[0].rows;
       for (const row of rows) if (baseEvents.has(eventKey(row.category, row.name, row.hash))) row.base = true;
       return rows;
     };
+    if (
+      !target.map &&
+      !category &&
+      !warnings.length &&
+      !this.failed?.size &&
+      (scope.with_events ||
+        joint ||
+        scopes.some(({ graph, ready, visible }) => mayNeedMedia(graph, ready, visible)))
+    ) {
+      const rows = await resolve(check.signal, new Map());
+      this.releaseGraph();
+      this.link = async () => rows;
+    } else this.link = resolve;
+    this.remember = async (rows, signal) => {
+      if (warnings.length || this.failed?.size) return;
+      if (storage) await storage.put(recordsToSave, rows, signal);
+      if (rememberMap) catalog.mapListings.set(target.alias, recordsToSave, rows, 'parsed');
+      else catalog.links.set(cacheKey, this.directory.tracks, prefetch, rows);
+    };
+    if (storage && !warnings.length && scope.with_events === false)
+      await storage.put(recordsToSave, undefined, check.signal);
   }
 
   private async prepare(
