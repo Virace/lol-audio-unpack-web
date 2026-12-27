@@ -74,7 +74,7 @@ npm run build
 | --- | --- |
 | [lol-audio-unpack-workbench](https://github.com/Virace/lol-audio-unpack-workbench) | 统一工作台前端、v1 业务契约与在线站点装配 |
 | [lol-audio-unpack](https://github.com/Virace/lol-audio-unpack) | LAU 本体、本机后端、媒体库、批量任务与业务资源 |
-| [league-tools-web](https://www.npmjs.com/package/league-tools-web) `3.0.0` | WAD、BIN、BNK、WPK 解析与 Wwise 播放关系求解 |
+| [league-tools-web](https://www.npmjs.com/package/league-tools-web) `3.0.1` | WAD、BIN、BNK、WPK 解析与 Wwise 播放关系求解 |
 | [lol-audio-event-semantics-web](https://www.npmjs.com/package/lol-audio-event-semantics-web) `0.1.0` | 离线事件语义分类与关联对象解析 |
 | [vgmstream-lite](https://www.npmjs.com/package/vgmstream-lite) `0.1.1` | 浏览器端音频流式解码与 WAV 生成 |
 | [riotmanifest](https://www.npmjs.com/package/riotmanifest) `3.2.0` | Riot CDN 清单（RMAN）解析与分片按需读取 |
