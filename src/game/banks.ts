@@ -52,13 +52,10 @@ export class Banks {
     const { locale } = this.catalog.source;
     const localized = path.replace(/^(ASSETS\/Sounds\/Wwise2016\/VO\/)en_US\//i, '$1' + locale + '/');
     if (localized === path) return path;
-    const hits = this.files.find(localized);
-    if (
-      hits.length &&
-      (hits.length !== 1 || !hits[0].name.endsWith('.' + locale + '.wad.client') || this.files.find(path).length)
-    )
+    const hits = [...this.files.find(path), ...this.files.find(localized)];
+    if (hits.length > 1 || (hits.length && !hits[0].name.endsWith('.' + locale + '.wad.client')))
       throw new Error('配音资源来源不唯一 · ' + path);
-    const resolved = hits.length ? localized : path;
+    const resolved = hits[0]?.path ?? path;
     this.voicePaths.set(path, resolved);
     return resolved;
   }
@@ -89,7 +86,7 @@ export class Banks {
           )
         : await read(this.check.signal);
     this.check();
-    if (!this.files.remote || this.catalog.source.locale === 'en_US') return units;
+    if (this.catalog.source.locale === 'en_US') return units;
     return units.map((unit) => ({ ...unit, bankPath: unit.bankPath.map((path) => this.voicePath(path)) }));
   }
 
@@ -222,10 +219,17 @@ export function depth(skin: Skin) {
   return skin.skin === 0 ? 0 : skin.parent && skin.parent % 1000 ? 2 : 1;
 }
 
-export async function ownership(banks: Banks, target: Target, selected: number[]): Promise<Owner[]> {
+export async function ownership(
+  banks: Banks,
+  target: Target,
+  selected: number[],
+  tracks: RawTrack[] = [],
+): Promise<Owner[]> {
   const { skins } = await banks.catalog.details(target, banks.check.signal);
   if (!target.id || !selected.every((n) => skins.some((s) => s.skin === n))) throw new Error('无法核实皮肤归属。');
   const paths = new Set<string>();
+  // 当前目录可能还含其他皮肤声明的容器。播放引用只扩展待查路径，不改变声明方。
+  const visible = new Set(tracks.map((track) => track.source.split('.wad.client/')[1]));
   const references = new Map<string, { level: number; id: number; category: string }[]>();
   for (const skin of skins) {
     const units = await banks.units(target, skin.skin);
@@ -235,7 +239,7 @@ export async function ownership(banks: Banks, target: Target, selected: number[]
         const rows = references.get(key) ?? [];
         rows.push({ level: depth(skin), id: skin.id!, category: unit.category });
         references.set(key, rows);
-        if (selected.includes(skin.skin)) paths.add(path);
+        if (selected.includes(skin.skin) || visible.has(path)) paths.add(path);
       }
   }
   const owners: Owner[] = [];

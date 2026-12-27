@@ -8,8 +8,9 @@ import { namingTag, restoreDialogue } from './semantics';
 import { workSlice } from './work-slice';
 import { mediaPosition, type SavedTrack } from './snapshot';
 
-// 目录结构、解析或事件规则变化时升级。业务资料另用宿主提供的修订号隔离。
-const revision = 1;
+// 媒体位置、预加载及事件解析规则变化时只升级目录。单 GAME 的皮肤序号来自 BIN 路径。
+const listingRevision = 2;
+const skinsRevision = 1;
 const maxExpanded = 48 * 1024 ** 2;
 type Stored = {
   tracks: (Omit<RawTrack, 'position'> & { position: number })[];
@@ -130,7 +131,7 @@ export class ListingStore {
 
   // 单 GAME 模式下，工作台会在请求目录前先查询皮肤。命中时不用重扫英雄 WAD。
   async skins(catalog: Catalog, target: Target, signal: AbortSignal, scan: () => Promise<number[]>) {
-    const key = this.key(catalog, target, [], 'skins');
+    const key = this.key(skinsRevision, catalog, target, [], 'skins');
     const saved = await this.storage.get('metadata', 'GAME', key, signal);
     if (saved && saved.bytes.length <= 2000 && saved.bytes.length % 2 === 0) {
       const ids = Array.from(new Uint16Array(saved.bytes.buffer, saved.bytes.byteOffset, saved.bytes.length / 2));
@@ -146,7 +147,7 @@ export class ListingStore {
     return ids;
   }
 
-  private key(catalog: Catalog, target: Target, ids: number[], category?: string) {
+  private key(revision: number, catalog: Catalog, target: Target, ids: number[], category?: string) {
     const { locale, metadata_locale } = catalog.source;
     return JSON.stringify([
       revision,
@@ -165,7 +166,7 @@ export class ListingStore {
   }
 
   forScope(catalog: Catalog, target: Target, ids: number[], category?: string) {
-    const key = this.key(catalog, target, ids, category);
+    const key = this.key(listingRevision, catalog, target, ids, category);
     return {
       get: (signal: AbortSignal) => this.get(key, catalog, target, signal),
       put: (records: SavedTrack[], events: RawEvent[] | undefined, signal: AbortSignal) =>

@@ -384,6 +384,11 @@ export async function exclusive(client: Catalog, scope: TrackScope, tracks: RawT
     return await inspect(client, target, check, async (banks) => {
       const index = new AudioIndex(banks);
       const paths = claims(await banks.groups(target, ids));
+      // 交付位置已由当前目录核实。跨组播放的原件也要与所选皮肤的祖先比较。
+      for (const track of tracks) {
+        const path = track.source.split('.wad.client/')[1];
+        if (path && track.skins && !paths.has(path)) paths.set(path, new Set());
+      }
       const wanted = new Set(tracks.map((track) => track.source));
       const locations = new Map<string, { item: Audio; owners: Set<number> }>();
       for (const [path, owners] of paths) {
@@ -405,7 +410,8 @@ export async function exclusive(client: Catalog, scope: TrackScope, tracks: RawT
         const { item, owners } = location;
         matched.set(track, item);
         if (target.prime) continue;
-        for (const number of owners) {
+        for (const number of track.skins ?? owners) {
+          if (!ids.includes(number)) continue;
           const group = selected.get(number) ?? new Set<Audio>();
           group.add(item);
           selected.set(number, group);
