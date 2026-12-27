@@ -165,5 +165,5 @@ export async function measure(label, operation) {
   };
   console.log(label, JSON.stringify(cost));
   record(label, { cost, requests, calls });
-  return { value, cost };
+  return { value, cost, calls };
 }

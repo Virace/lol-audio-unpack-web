@@ -147,10 +147,17 @@ export class ListingStore {
       const pin = sessionStorage.getItem(supplementPin);
       if (!pin?.startsWith(key + '/')) return;
       const saved = await this.storage.get('metadata', 'GAME', key, signal);
-      if (!saved || saved.bytes.length > 65536 || pin !== key + '/' + (await digest(saved.bytes))) return;
+      signal.throwIfAborted();
+      if (!saved || saved.bytes.length > 65536 || pin !== key + '/' + (await digest(saved.bytes))) {
+        signal.throwIfAborted();
+        console.debug('补查记录缺失、过期或与标签页摘要不符，重新核查全部声明。');
+        return;
+      }
+      signal.throwIfAborted();
       return JSON.parse(new TextDecoder().decode(saved.bytes));
     } catch {
       signal.throwIfAborted();
+      console.debug('无法读取补查记录，重新核查全部声明。');
     }
   }
 
@@ -160,6 +167,7 @@ export class ListingStore {
       const bytes = new TextEncoder().encode(JSON.stringify(value));
       if (bytes.length > 65536) return;
       const pin = key + '/' + (await digest(bytes));
+      signal.throwIfAborted();
       if (await this.storage.putDerived('metadata', 'GAME', key, signal, [bytes])) {
         signal.throwIfAborted();
         sessionStorage.setItem(supplementPin, pin);
@@ -223,10 +231,12 @@ export class ListingStore {
       signal.throwIfAborted();
       const saved = await restore(data, catalog, target, signal);
       if (saved) await this.storage.touchListing(key, signal);
+      else console.debug('媒体目录与当前来源不符，重新解析。');
       return saved;
     } catch {
       // 单项损坏或浏览器不支持解压时，仅重建当前查询。
       signal.throwIfAborted();
+      console.debug('无法恢复媒体目录，重新解析。');
     }
   }
 

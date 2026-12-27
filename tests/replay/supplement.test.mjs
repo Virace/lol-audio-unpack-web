@@ -1,3 +1,5 @@
+import { measuredSample } from './costs.mjs';
+import { stabilityTests } from './stability.mjs';
 import assert from 'node:assert/strict';
 import { test, beforeEach, afterEach } from 'node:test';
 import { mkdtempSync, readFileSync } from 'node:fs';
@@ -81,7 +83,7 @@ test('已核双清单首次补查、命中、实际直存、重开和逐件交�
   const {
     value: { b, s },
   } = await measure('trial.open', () => start(t));
-  const { value: m, cost } = await measure('trial.23', () => query(b, s));
+  const { value: m, cost } = await measuredSample('trial.23', () => query(b, s));
   checkRelations(m, cases[0]);
   record('trial.load', loads);
   assert.deepEqual(
@@ -90,7 +92,7 @@ test('已核双清单首次补查、命中、实际直存、重开和逐件交�
   );
   assert.ok(cost.ranges > 0 && cost.ranges < 36 && cost.bytes + 8401 < 7695171 / 2, JSON.stringify(cost));
   const item = position(s, m, sfx[0]);
-  assert.equal((await measure('trial.direct', () => direct(b, item))).value, 15245);
+  assert.equal((await measuredSample('trial.direct', () => direct(b, item))).value, 15245);
   const hot = await measure('trial.hot', () => query(b, { ...s, known_stamp: m.stamp }));
   assert.equal(hot.value.unchanged, true);
   assert.equal(hot.cost.ranges + hot.cost.reads, 0);
@@ -100,11 +102,13 @@ test('已核双清单首次补查、命中、实际直存、重开和逐件交�
   const hit = await measure('trial.reopen', () => query(again.b, again.s));
   checkRelations(hit.value, cases[0]);
   assert.equal(hit.cost.reads + hit.cost.ranges, 0);
-  const after = await measure('trial.reopen.direct', () => direct(again.b, position(again.s, hit.value, sfx[0])));
+  const after = await measuredSample('trial.reopen.direct', () =>
+    direct(again.b, position(again.s, hit.value, sfx[0])),
+  );
   assert.equal(after.value, 15245);
   assert.ok(after.cost.ranges > 0 && after.cost.ranges < 36);
   assert.equal(loads.length, 2);
-  await measure('trial.zip', () => checkOriginals(again.b, again.s, hit.value, cases[0]));
+  await measuredSample('trial.zip', () => checkOriginals(again.b, again.s, hit.value, cases[0]));
   record('trial.loads', loads);
 });
 
@@ -139,6 +143,38 @@ test('同声明的 24 号不在授权范围内', async (t) => {
   checkRelations(value, urgot24);
   assert.equal(loads.length, 1);
   assert.deepEqual([cost.ranges, cost.bytes], [72, 7676210]);
+});
+
+test('证据首次单选后同页改选 24 号仍须补查未覆盖的声明', async (t) => {
+  const { b, s } = await start(t);
+  const m = await query(b, s);
+  checkRelations(m, cases[0]);
+  const { value, cost } = await measure('trial.switch24', () =>
+    query(b, { ...hero(s, [24]), known_stamp: m.stamp }),
+  );
+  checkRelations(value, urgot24);
+  assert.notEqual(value.stamp, m.stamp);
+  assert.deepEqual(
+    loads.map((x) => x.bytes),
+    [8401, 8401],
+  );
+  assert.deepEqual([cost.ranges, cost.bytes], [52, 4309715]);
+  record('switch24.loads', loads);
+});
+
+test('证据只覆盖单选，合选、全选和亚索两版分别按真实来源核对', async (t) => {
+  const { b, s } = await start(t, 0);
+  for (const c of cases.slice(1, 3)) {
+    const { value } = await measure('trial.' + c.label, () => query(b, hero(s, c.skins)));
+    checkRelations(value, c);
+  }
+  for (const c of cases.slice(3)) {
+    const current = hero(await open(b, c.patch), c.skins, 'Yasuo');
+    const { value } = await measure('trial.' + c.label, () => query(b, current));
+    checkRelations(value, c);
+    await measure('trial.zip.' + c.label, () => checkOriginals(b, current, value, c));
+  }
+  assert.equal(loads.length, 0);
 });
 
 test('取消读取证据不补查、不发布，可以重试', async (t) => {
@@ -203,4 +239,10 @@ test('已核证据中的第三份同号原件发生变化时全查并拒绝补�
   assert.ok(m.events.some((e) => e.missing_media?.includes(sfx[0])));
   assert.ok(m.events.every((e) => e.targets.every(([id]) => id !== sfx[0])));
   record('trial.rejected', { changed, warnings: m.warnings, missing: m.events.filter((e) => e.missing_media) });
+});
+
+stabilityTests((t) => {
+  const b = createBackend(JSON.parse(resources));
+  t.after(() => b.close());
+  return b;
 });

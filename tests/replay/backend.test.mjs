@@ -1,7 +1,8 @@
+import { measuredSample } from './costs.mjs';
 import assert from 'node:assert/strict';
 import { test, beforeEach, afterEach } from 'node:test';
 import { readFileSync } from 'node:fs';
-import { setTimeout as delay } from 'node:timers/promises';
+import { observeAudio, until, stabilityTests } from './stability.mjs';
 import { freshTab } from '../tab.mjs';
 import { sha, measure, missing, record, saved, blockRanges, transfers } from './host.mjs';
 import { ctx, open, fromGame, sona, seedLegacy } from './inputs.mjs';
@@ -63,14 +64,14 @@ test('空库厄加特 23 号冷查、原件直存、热查、同页换肤和重�
     '冷查超出完整基线 ' + JSON.stringify(cost),
   );
   const item = position(s, m, sfx[0]);
-  const first = await measure('direct.23', () => direct(b, item));
+  const first = await measuredSample('direct.23', () => direct(b, item));
   assert.equal(first.value, 15245);
   assert.ok(first.cost.logical >= 15245);
   assert.ok(first.cost.logical < 426910 && first.cost.ranges === 0, '同会话直存重复核查全部副本');
   const hot = await measure('hot.23', () => query(b, { ...s, known_stamp: m.stamp }));
   assert.equal(hot.value.unchanged, true);
   assert.equal(hot.cost.ranges + hot.cost.reads, 0);
-  const next = await measure('switch.24', () => query(b, { ...hero(s, [24]), known_stamp: m.stamp }));
+  const next = await measuredSample('switch.24', () => query(b, { ...hero(s, [24]), known_stamp: m.stamp }));
   assert.notEqual(next.value.stamp, m.stamp);
   checkRelations(next.value, urgot24);
   assert.ok(next.cost.logical < 409777 && next.cost.ranges === 0, '同声明换肤重复核查全部副本');
@@ -85,7 +86,7 @@ test('空库厄加特 23 号冷查、原件直存、热查、同页换肤和重�
   checkRelations(restored.value, cases[0]);
   assert.equal(restored.cost.reads + restored.cost.ranges, 0);
   const picked = position(scope, restored.value, sfx[0]);
-  const after = await measure('reopen.direct', () => direct(again, picked));
+  const after = await measuredSample('reopen.direct', () => direct(again, picked));
   assert.ok(after.cost.logical >= 15245);
   assert.ok(
     after.cost.ranges > 0 && after.cost.ranges < 71 && after.cost.bytes < 7695171,
@@ -129,31 +130,7 @@ test('试听解码、试听后保存与跨会话首次换肤', async (t) => {
     scope = hero(o, [23]);
   const m = await query(first, scope),
     item = position(scope, m, sfx[0]);
-  const blocks = [];
-  // 解码和排队沿用发行 Worker，只在输出端观察送入 Web Audio 的浮点样本。
-  globalThis.AudioContext = class {
-    currentTime = 0;
-    async resume() {}
-    async suspend() {}
-    async close() {}
-    createGain() {
-      return { gain: {}, connect() {}, disconnect() {} };
-    }
-    createBufferSource() {
-      return { playbackRate: {}, connect() {}, disconnect() {}, start() {}, stop() {} };
-    }
-    createBuffer(channels, frames, rate) {
-      return {
-        duration: frames / rate,
-        copyToChannel(samples) {
-          blocks.push({ channels, frames, rate, nonzero: samples.some((x) => Number.isFinite(x) && x !== 0) });
-        },
-      };
-    }
-  };
-  t.after(() => {
-    delete globalThis.AudioContext;
-  });
+  const blocks = observeAudio(t);
   await measure('preview.23', async () => {
     const session = first.openPreview({ item }, ctx());
     try {
@@ -168,26 +145,18 @@ test('试听解码、试听后保存与跨会话首次换肤', async (t) => {
       session.release();
     }
   });
-  assert.equal((await measure('after.preview', () => direct(first, item))).value, 15245);
+  assert.equal((await measuredSample('after.preview', () => direct(first, item))).value, 15245);
   first.close();
   const b = backend(t),
     s = hero(await open(b), [24]);
   await b.details(s, ctx());
-  const changed = await measure('reopen.24', () => query(b, s));
+  const changed = await measuredSample('reopen.24', () => query(b, s));
   checkRelations(changed.value, urgot24);
   assert.ok(
     changed.cost.ranges > 0 && changed.cost.ranges < 72 && changed.cost.bytes < 7676210,
     '刷新换肤未复用核查范围',
   );
 });
-
-async function until(ready) {
-  const start = performance.now();
-  while (!ready()) {
-    assert.ok(performance.now() - start < 10000, '未收到预期的异步事件');
-    await delay(5);
-  }
-}
 
 test('取消在途区间可以重试，切换来源让旧请求和旧位置失效', async (t) => {
   const b = backend(t),
@@ -238,7 +207,7 @@ test('厄加特 23 号的物理来源、原始声明和换肤后完整交付', a
   assert.ok(copies.every((x) => !x.skins.includes(23)));
   await query(b, hero(o, [0]));
   await assert.rejects(b.deliver(options([{ ...item, scope: hero(o, [0]) }]), ctx()));
-  const { cost } = await measure('zip.23', () => checkOriginals(b, s, m, cases[0]));
+  const { cost } = await measuredSample('zip.23', () => checkOriginals(b, s, m, cases[0]));
   assert.ok(cost.ranges <= 18 && cost.bytes <= 11637791, '批量交付重复读取了已核的分片');
 });
 
@@ -327,7 +296,7 @@ for (const [map, count, id, expected] of [
     const { value: m } = await measure('map.' + map, () => query(b, s));
     assert.equal(m.tracks.length, count);
     assert.deepEqual(m.warnings, []);
-    const { cost } = await measure('map.direct.' + map, () => direct(b, position(s, m, id), expected));
+    const { cost } = await measuredSample('map.direct.' + map, () => direct(b, position(s, m, id), expected));
     assert.ok(cost.reads > 0 && cost.ranges <= 1);
     b.close();
     const next = backend(t),
@@ -342,3 +311,5 @@ for (const [map, count, id, expected] of [
     assert.ok(fresh.cost.reads > 0 && fresh.cost.ranges > 0);
   });
 }
+
+stabilityTests(backend);

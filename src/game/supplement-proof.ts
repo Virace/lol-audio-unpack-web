@@ -61,13 +61,20 @@ async function load(signal: AbortSignal): Promise<Proof | undefined> {
     credentials: 'omit',
     redirect: 'error',
   });
+  signal.throwIfAborted();
   const length = Number(response.headers.get('content-length'));
   if (response.status !== 200 || !(length > 0 && length <= 65536)) {
     await response.body?.cancel();
+    console.debug('本地补查文件不可用或长度无效，重新核查全部声明。');
     return;
   }
   const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.length !== length || (await digest(bytes)) !== pin) return;
+  signal.throwIfAborted();
+  if (bytes.length !== length || (await digest(bytes)) !== pin) {
+    signal.throwIfAborted();
+    console.debug('本地补查文件长度或摘要不符，重新核查全部声明。');
+    return;
+  }
   signal.throwIfAborted();
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
 }
@@ -82,7 +89,10 @@ export async function localProof(
 ): Promise<Fact[] | undefined> {
   const proof = await load(banks.check.signal);
   banks.check();
-  if (proof) return selectCandidates(proof, banks, target, group, ids, requests);
+  if (!proof) return;
+  const facts = selectCandidates(proof, banks, target, group, ids, requests);
+  if (!facts) console.debug('本地补查证据与来源、声明范围或媒体身份不符，重新核查全部声明。');
+  return facts;
 }
 
 export function selectCandidates(

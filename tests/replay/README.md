@@ -34,3 +34,13 @@
 单独运行 `npm run test:supplement` 可验证本地证据。除 `LAU_RESOURCES` 和 `LAU_REPLAY` 外，设置 `LAU_PROOF` 指向已完整独立核对的 supplement-v1 原始 JSON，`LAU_TRIAL_DIR` 指向仓内现有的任务临时目录。测试只接受 [supplement.test.mjs](supplement.test.mjs) 固定的文件摘要，每次新建一个 trial- 子目录装配试验构建。仅限 16.24 表中这对清单、zh_CN 普通厄加特 23 号的 7 个补查 ID。先从真实声明和事件求出缺口，再逐份验证 21 个候选和实际交付。
 
 浏览器复核时，在独立回环站点装配试验构建和同版资源，将同一份文件原样映射为同源 `/lau-supplement.json`，带准确的 Content-Length。记录该文件的读取和校验开销。证据未命中时核实完整补查，切勿把试验产物放入默认包或发布站点。`npm run check`、`npm run test:media` 和 `npm run package` 都不启用该入口。
+
+## 复算共同样本
+
+两条实样命令各用一个新的 `LAU_TRACE`。命令成功后，分别用默认的 `dist/backend.js` 和日志中“试验构建”目录下的 `backend.js` 复算。最后一项填写实际被测的完整提交号。脚本会核对模块摘要、清单和配音，从轨迹逐行计算关系和原件摘要，再与共同样本比对。输出的 `revision` 和 `input_sha256` 来自样本文件，`run_revision` 标明本次任务。
+
+```sh
+node tests/replay/report.mjs <media-cases.json> <单次完整轨迹.jsonl> <backend.js> <任务修订> <被测提交>
+```
+
+[读取上限](costs.mjs) 只适用于表中的录制输入和测试中的操作顺序。整片按清单对逻辑读取和预取重新规划并去重，包含命中缓存的部分。实际传输另计 Range 数和字节。[改件与故障对照](stability.mjs) 在 Worker 返回时改变内存副本或注入读取错误。试听同时核对送入解码器的原件摘要和输出的 PCM。

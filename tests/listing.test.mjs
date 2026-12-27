@@ -525,3 +525,233 @@ test('本地证据逐项限定双清单、解释版本、身份、语言、覆�
     assert.equal(selectCandidates(...args), undefined, String(change));
   }
 });
+
+// 只记录中断之后发起的工作。已交给 Worker 或 WebCrypto 的操作允许返回。
+for (const stage of ['核查最后副本', '原件摘要在途', '再次核实候选']) {
+  test(stage + '时取消不再计算摘要、描述位置、规划或读取，重试须成功', async (t) => {
+    const { create, pins } = tab(t);
+    if (stage === '再次核实候选') checkSkin23(await create().open(t));
+    const f = create();
+    const ac = new AbortController();
+    const starts = { hash: 0, describe: 0, position: 0, plan: 0, read: 0 };
+    const files = f.catalog.archives();
+    const source = f.catalog.source;
+    const stamp = source.source_stamp;
+    Object.defineProperty(source, 'source_stamp', {
+      get() {
+        if (ac.signal.aborted) starts.position++;
+        return stamp;
+      },
+    });
+    for (const [owner, name, kind] of [
+      [files, 'unique', 'describe'],
+      [files, 'prefetch', 'plan'],
+      [files, 'readPaths', 'plan'],
+      [files, 'window', 'read'],
+      [files, 'asset', 'read'],
+    ]) {
+      const fn = owner[name];
+      t.mock.method(owner, name, function (...args) {
+        if (ac.signal.aborted) starts[kind]++;
+        return fn.apply(this, args);
+      });
+    }
+    const hash = crypto.subtle.digest.bind(crypto.subtle);
+    const started = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    t.mock.method(crypto.subtle, 'digest', async (...args) => {
+      if (ac.signal.aborted) starts.hash++;
+      const result = hash(...args);
+      if (stage !== '核查最后副本' && args[1].byteLength === original.length) {
+        started.resolve();
+        await release.promise;
+      }
+      return result;
+    });
+    const media = f.catalog.tools.media,
+      inspect = media.inspectWem;
+    media.inspectWem = (bytes) => {
+      if (stage === '核查最后副本' && f.reads.length === 3) ac.abort();
+      return inspect(bytes);
+    };
+    const previous = [...pins];
+    const interrupted = assert.rejects(f.open(t, [23], true, 'joint', ac.signal), { name: 'AbortError' });
+    if (stage !== '核查最后副本') {
+      await started.promise;
+      ac.abort();
+      release.resolve();
+    }
+    await interrupted;
+    assert.deepEqual([...pins], previous);
+    assert.deepEqual(f.reads, allCopies);
+    assert.deepEqual(starts, { hash: 0, describe: 0, position: 0, plan: 0, read: 0 });
+    f.reads.length = 0;
+    media.inspectWem = inspect;
+    checkSkin23(await f.open(t, [23], true, 'joint'));
+    assert.deepEqual(f.reads, allCopies);
+  });
+}
+
+test('恢复的目录只供浏览，试听前复核实际声明、冲突和原件，失败后允许重试', async (t) => {
+  const { create, pins } = tab(t);
+  checkSkin23(await create().open(t));
+  const first = [...original];
+  const f = create({ copies: [first, original, original] });
+  const { listing, stamp } = await f.open(t);
+  assert.deepEqual(f.reads, []);
+  const clip = listing.locate({ id: sfx, stamp, source: wad + '/' + base });
+  first[3]++;
+  await assert.rejects(clip.read(signal), /原件|位置|不完整|不唯一/);
+  assert.ok(fullScan(f));
+  first[3]--;
+  assert.deepEqual([...(await clip.read(signal))], original);
+  pins.clear();
+  const bad = create({ copies: [original, original, [1, 2, 3, 5]] });
+  const restored = await bad.open(t);
+  assert.deepEqual(bad.reads, []);
+  await assert.rejects(
+    restored.listing.locate({ id: sfx, stamp: restored.stamp, source: wad + '/' + base }).read(signal),
+    /原件|位置|不完整|不唯一/,
+  );
+  assert.ok(fullScan(bad));
+});
+
+test('配音改变后重新全查，不复用上次选择', async (t) => {
+  const { create } = tab(t);
+  checkSkin23(await create().open(t));
+  const english = 'Game/DATA/FINAL/Champions/Urgot.en_US.wad.client';
+  const other = create({ voices: [[voice, english]] });
+  other.catalog.source.locale = 'en_US';
+  other.catalog.source.metadata_locale = 'en_US';
+  const result = await other.open(t, [23], true, 'joint');
+  assert.ok(fullScan(other));
+  assert.deepEqual(result.events[0].targets, [
+    [vo, english + '/' + voice],
+    [sfx, wad + '/' + base],
+  ]);
+});
+
+test('目录和补查记录超过 14 天后重新全查', async (t) => {
+  const { create } = tab(t);
+  checkSkin23(await create().open(t));
+  const logs = t.mock.method(console, 'debug', () => {});
+  const before = Date.now();
+  t.mock.method(Date, 'now', () => before + 14 * 86400000 + 1);
+  const expired = create();
+  checkSkin23(await expired.open(t));
+  assert.ok(fullScan(expired));
+  assert.deepEqual(expired.reads, allCopies);
+  const reasons = logs.mock.calls.map((c) => c.arguments[0]);
+  assert.ok(reasons.some((x) => x.includes('目录已过期')));
+  assert.ok(reasons.some((x) => x.includes('补查记录')));
+});
+
+test('原件摘要在途时改选，迟到的结果不能再描述原件、覆盖当前目录或写入标签页', async (t) => {
+  const { create, pins } = tab(t);
+  const f = create();
+  const b = backend(t, f.catalog);
+  const scope = { champion: 'Urgot', skin_ids: [23], with_events: true };
+  const started = Promise.withResolvers(),
+    release = Promise.withResolvers();
+  const hash = crypto.subtle.digest.bind(crypto.subtle);
+  t.mock.method(crypto.subtle, 'digest', async (...args) => {
+    const result = hash(...args);
+    if (args[1].byteLength === original.length) {
+      started.resolve();
+      await release.promise;
+    }
+    return result;
+  });
+  const late = assert.rejects(b.media(scope, ctx()), { name: 'AbortError' });
+  await started.promise;
+  const other = { ...scope, skin_ids: [9] };
+  const now = await b.media(other, ctx());
+  const unique = t.mock.method(f.catalog.archives(), 'unique');
+  release.resolve();
+  await late;
+  assert.equal(unique.mock.callCount(), 0);
+  assert.equal(pins.size, 0);
+  assert.deepEqual(await b.media({ ...other, known_stamp: now.stamp }, ctx()), {
+    unchanged: true,
+    stamp: now.stamp,
+  });
+  checkSkin23(await b.media(scope, ctx()));
+});
+
+test('恢复后共享声明读取，取消一位试听者不损伤仍在等待的请求', async (t) => {
+  const { create } = tab(t);
+  checkSkin23(await create().open(t));
+  const f = create();
+  const { listing, stamp } = await f.open(t);
+  const clip = listing.locate({ id: sfx, stamp, source: wad + '/' + base });
+  const ac = new AbortController(),
+    started = Promise.withResolvers(),
+    release = Promise.withResolvers();
+  const files = f.catalog.archives(),
+    asset = files.asset;
+  let pending = 0;
+  files.asset = async (hit, reading) => {
+    if (hit.path.endsWith('/skin23.bin')) {
+      pending++;
+      started.resolve();
+      await release.promise;
+      reading.throwIfAborted();
+    }
+    return asset(hit);
+  };
+  const first = clip.read(ac.signal);
+  await Promise.race([started.promise, first.then(() => assert.fail('尚未核对声明已返回原件'))]);
+  const cancelled = assert.rejects(first, { name: 'AbortError' });
+  const other = clip.read(signal);
+  ac.abort();
+  release.resolve();
+  await cancelled;
+  assert.deepEqual([...(await other)], original);
+  assert.equal(pending, 1);
+});
+
+for (const phase of ['规划', '规划返回', '预取']) {
+  test(phase + '时取消不再准备其他 WAD 或处理迟到的规划', async () => {
+    const { readWindows } = await vite.ssrLoadModule('/src/game/windows.ts');
+    const ac = new AbortController();
+    const started = Promise.withResolvers(),
+      pending = Promise.withResolvers();
+    const extra = [];
+    const spans = [0, 1].map((i) => ({
+      offset: 0n,
+      length: 8n,
+      input: {
+        async plan() {
+          if (ac.signal.aborted) extra.push('plan');
+          if (i === 0 && phase === '规划') ac.abort();
+          if (i === 0 && phase === '规划返回') {
+            started.resolve();
+            await pending.promise;
+          }
+          return [];
+        },
+        async prefetch() {
+          if (ac.signal.aborted) extra.push('prefetch');
+          if (i === 0 && phase === '预取') ac.abort();
+        },
+      },
+    }));
+    const windows = readWindows(
+      spans,
+      (s) => [s],
+      ac.signal,
+      () => {
+        if (ac.signal.aborted) extra.push('rank');
+        return 0;
+      },
+    );
+    const late = assert.rejects(windows.next(), { name: 'AbortError' });
+    if (phase === '规划返回') {
+      await started.promise;
+      ac.abort();
+      pending.resolve();
+    }
+    await late;
+    assert.deepEqual(extra, []);
+  });
+}

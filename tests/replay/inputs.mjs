@@ -22,6 +22,7 @@ export async function open(b, patch = '16.24') {
   const o = await b.open({ kind: 'cdn', source_ref, locale: 'zh_CN' }, ctx());
   assert.ok(o.builds.content.startsWith(patch + '.'));
   assert.equal(o.locale, 'zh_CN');
+  record('opened', { patch, game, lcu, locale: o.locale, build: o.builds.content });
   return o;
 }
 
