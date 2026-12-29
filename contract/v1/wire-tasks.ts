@@ -43,7 +43,9 @@ export type MusicResult = { skins: Skin[]; error?: never } | (ErrorRecord & { er
 export type BatchFilter = {
   filter?: 'all' | 'VO' | 'SFX' | 'MUS' | 'category';
   category?: string;
+  /** 按英雄和类型匹配大厅音频，独立于局内筛选。 */
   lobby?: boolean;
+  /** 仅筛选局内音频。已选原皮、地图和匹配的大厅音频保留。 */
   unique_only?: boolean;
 };
 export type BatchExport = BatchSource & BatchFilter & OutputOptions & { kind: 'batch'; action: 'export' };
@@ -156,7 +158,7 @@ export type Totals = {
   lobby_missing_kinds?: string[];
 };
 
-export type ArchiveFailure = ErrorRecord & { id: number; source: string };
+export type ArchiveFailure = ErrorRecord & { id: number; source: string; stage?: string };
 export type ExportFailure = ArchiveFailure & Partial<FileRecord> & { file: string };
 export type FileRecord = {
   id: number;
