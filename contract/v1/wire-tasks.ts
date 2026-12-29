@@ -47,10 +47,16 @@ export type BatchFilter = {
   unique_only?: boolean;
 };
 export type BatchExport = BatchSource & BatchFilter & OutputOptions & { kind: 'batch'; action: 'export' };
-export type BatchJob =
-  | BatchExport
-  | (BatchSource & BatchFilter & { kind: 'batch'; action: 'archive' })
-  | (BatchSource & BatchFilter & { kind: 'batch'; action: 'audit'; filter?: 'all' | 'category' });
+/** 只保留范围与来源，不写导出目录。 */
+export type BatchArchive = BatchSource & BatchFilter & { kind: 'batch'; action: 'archive' };
+export type BatchJob = BatchExport | BatchArchive;
+/** 仅供仍接收旧包请求的本机服务。新工作台不启动诊断任务。 */
+export type LegacyAudit = BatchSource &
+  BatchFilter & {
+    kind: 'batch';
+    action: 'audit';
+    filter?: 'all' | 'category';
+  };
 
 /** 同号的两个位置用各自的 source；stamp 与 scope 一起还原原始的查询。 */
 export type LocalSelection = SelectionItem & { stamp: string };
@@ -69,6 +75,7 @@ export type SelectionJob = OutputOptions & {
 export type SelectionRequest = SelectionJob &
   ({ items: LocalSelection[]; library_groups?: never } | { library_groups: LibraryGroup[]; items?: never });
 export type StartQuery = { label: string; submission?: string } & (SelectionRequest | BatchJob);
+export type LegacyStartQuery = StartQuery | (LegacyAudit & { label: string; submission?: string });
 export type SaveSingleQuery = SelectionJob & {
   alongside: string;
   label: string;

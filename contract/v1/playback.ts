@@ -1,8 +1,8 @@
 import type { Position } from './index';
-import type { ErrorRecord } from './operations';
+import type { ErrorRecord, Retention } from './operations';
 
-/** item 是原始位置引用。save 仅请求在试听时额外保存原件，不授权覆盖或导出。 */
-export type PreviewInput = { item: Position; save: boolean };
+/** retain_wem 仅复用实际读取的完整 WEM，与旧版 save 额外保存互斥。 */
+export type PreviewInput = { item: Position; save: boolean; retain_wem?: true };
 
 /** 未声明的扩展关闭。region 还需要 seek，设备选择还需浏览器支持。 */
 export type PreviewCapabilities = {
@@ -25,7 +25,7 @@ export type PreviewState = {
 };
 
 export type PreviewRegion = { start: number; end: number };
-export type PreviewSaveResult = { status: 'saved' | 'skipped' } | (ErrorRecord & { status: 'failed' });
+export type PreviewSaveResult = Retention;
 
 /** 会话仅对应一个位置。所有控制都不改变交付范围。详见 playback.md。 */
 export interface PreviewSession {

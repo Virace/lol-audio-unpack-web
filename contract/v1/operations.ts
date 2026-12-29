@@ -28,11 +28,13 @@ import type {
   Boot,
   Moving,
   Profile,
+  ProfileRevision,
   ProfileUpdate,
   StoredFavorite,
   ClientSetup,
   Onboard,
   StorageSetup,
+  SetupRevision,
   StorageChange,
   SourceChange,
   StoragePreview,
@@ -76,18 +78,24 @@ export type Empty = Record<string, never>;
 export type Key = { key: string };
 
 export interface Operations<Binary = Uint8Array> extends LauUpdateOperations {
-  init: Operation<{ discover?: boolean }, Boot | Moving>;
+  init: Operation<{ discover?: boolean; accepted_preselection?: string }, Boot | Moving>;
   profile: Operation<Empty, Profile>;
-  'profile-update': Operation<ProfileUpdate, { ok: true; favorite?: StoredFavorite | null }>;
+  'profile-update': Operation<
+    ProfileUpdate,
+    { ok: true; favorite?: StoredFavorite | null; settings_revision?: ProfileRevision }
+  >;
   'archive-favorite': Operation<Key, StoredFavorite | null>;
   'inspect-client': Operation<{ path: string }, Client>;
   open: Operation<{ path: string; locale?: string | null }, LocalSource>;
-  setup: Operation<ClientSetup | Onboard | StorageSetup | Empty, StorageChange | SourceChange | Moving>;
+  setup: Operation<
+    ((ClientSetup | Onboard | StorageSetup) & { settings_revision?: SetupRevision }) | Empty,
+    StorageChange | SourceChange | Moving
+  >;
   'storage-preview': Operation<{ root: string }, StoragePreview>;
   migration: Operation<Empty, Migration>;
   pick: Operation<{ kind: 'client' | 'directory' }, string>;
   folder: Operation<{ path: string; file?: string }, true>;
-  diagnostics: Operation<{ prepare?: boolean; level?: LogLevel }, Diagnostics>;
+  diagnostics: Operation<{ prepare?: boolean; level?: LogLevel; settings_revision?: string }, Diagnostics>;
   'page-error': Operation<PageError, { request_id: string }>;
 
   details: Operation<TrackScope, Details>;
@@ -105,7 +113,7 @@ export interface Operations<Binary = Uint8Array> extends LauUpdateOperations {
   cover: Operation<CoverQuery, Binary>;
   'item-icon': Operation<TrackScope & { id: number }, Binary>;
   parameters: Operation<ProbeQuery, Probe[]>;
-  pcm: Operation<Omit<PreviewQuery, 'save'>, PcmInfo>;
+  pcm: Operation<Omit<PreviewQuery, 'save' | 'retain_wem'>, PcmInfo>;
   preview: Operation<PreviewQuery, string>;
   waveform: Operation<Key, Waveform | null>;
   'preview-save': Operation<Key, PreviewSave>;

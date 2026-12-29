@@ -226,12 +226,17 @@ export type ItemDirectory = Warnings & {
 };
 
 export type AudioInfo = { duration: number; channels: number; rate: number; format?: string };
-export type Probe = AudioInfo | (ErrorRecord & { error: string; saveError?: boolean });
+export type Retention = { status: 'saved' | 'skipped' } | (ErrorRecord & { status: 'failed' });
+export type Probe = (AudioInfo | (ErrorRecord & { error: string; saveError?: boolean })) & {
+  /** 仅 retainWem。入库回执独立于取参数的成败。 */
+  retention?: Retention;
+};
 export type ProbeQuery = {
   scope: TrackScope;
   stamp: string;
   items: { id: number; source: string }[];
   save?: boolean;
+  retain_wem?: true;
 };
 export type PcmInfo = {
   format: string;
@@ -244,7 +249,7 @@ export type PcmInfo = {
   played: false;
 };
 
-export type PreviewQuery = SelectionItem & { stamp: string; save?: boolean };
+export type PreviewQuery = SelectionItem & { stamp: string; save?: boolean; retain_wem?: true };
 export type PreviewSave =
   { status: 'waiting' | 'saving' | 'saved' | 'skipped' } | (ErrorRecord & { status: 'failed'; error: string });
 export type Waveform = Partial<AudioInfo> & ErrorRecord & { peaks: number[] };

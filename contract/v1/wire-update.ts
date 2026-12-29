@@ -3,8 +3,11 @@ import type { ErrorRecord } from './wire-catalog';
 
 export type LauRoute = 'github' | 'cnb' | `preset-${string}` | 'custom';
 type RouteChoice = { id: Exclude<LauRoute, 'custom'>; prefix?: never } | { id: 'custom'; prefix: string };
+type UpdateChannel = 'stable' | 'preview';
 export type LauUpdateSettings = { revision: string } & (
-  { auto_check: boolean; route?: RouteChoice } | { auto_check?: boolean; route: RouteChoice }
+  | { auto_check: boolean; route?: RouteChoice; channel?: UpdateChannel }
+  | { auto_check?: boolean; route: RouteChoice; channel?: UpdateChannel }
+  | { auto_check?: boolean; route?: RouteChoice; channel: UpdateChannel }
 );
 export type LauUpdateTarget = { revision: string; version: string };
 export type LauUpdateReminder = LauUpdateTarget & { action: 'later' | 'skip' | 'reset' };
@@ -39,9 +42,10 @@ export type LauUpdateStatus = UpdateResult & {
   last_success_at: string | null;
   stale: boolean;
   auto_check: boolean;
-  channel: 'stable' | 'preview';
+  channel: UpdateChannel;
   platform: 'win-amd64' | 'linux-x86_64' | 'macos-arm64';
-  package: 'cli' | 'full';
+  /** 便携包同时提供 lau 与 lau-web。此值表示完整能力，不拼入文件名。 */
+  package: 'full';
   route: {
     selected: LauRoute;
     prefix: string | null;
