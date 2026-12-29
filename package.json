@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/listing.test.mjs tests/classic.test.mjs",
+    "test": "node --test tests/listing.test.mjs tests/classic.test.mjs tests/lobby.test.mjs",
     "test:media": "npm run build && node --test tests/replay/backend.test.mjs",
     "test:supplement": "node --test tests/replay/supplement.test.mjs",
     "check": "tsc --noEmit && npm test",

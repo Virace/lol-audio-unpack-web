@@ -55,6 +55,7 @@ export function createBackend(resources: Resources): Backend {
   // 普通、经典和两组大厅可以并行打开。离开英雄时释放已打开的容器，保留会话选择。
   const active = new Map<string, Slot>();
   let subject: string | undefined;
+  let pendingFamily: { champion: string; controller: AbortController } | undefined;
 
   function check(ctx: CallContext) {
     ctx.signal.throwIfAborted();
@@ -67,6 +68,7 @@ export function createBackend(resources: Resources): Backend {
     subject = undefined;
   }
   function reset() {
+    cancelFamily();
     clearListings();
     audio.close();
     session.clear();
@@ -89,17 +91,20 @@ export function createBackend(resources: Resources): Backend {
     client.validate(scope);
     return { client, verify: sourceCheck(client, ctx) };
   }
+  function cancelFamily() {
+    if (pendingFamily) stopReading(pendingFamily.controller, closed ? 'closed' : 'source');
+    pendingFamily = undefined;
+  }
   function switchTo(target: Target) {
     const next = subjectId(target);
+    if (pendingFamily && pendingFamily.champion !== next) cancelFamily();
     if (subject !== next) clearListings();
     subject = next;
   }
-  function replaceMedia(...scopes: TrackScope[]) {
-    const lobbies = new Set(
-      scopes.filter((s) => s.champion && skinIds(s.skin_ids).includes(0)).map((s) => 'lobby/' + s.champion),
-    );
+  function replaceMedia() {
+    // switchTo 已处理英雄切换。同一英雄的两组大厅都不依赖本次选择的皮肤。
     for (const [id, slot] of active)
-      if (!lobbies.has(id)) {
+      if (id.startsWith('media/')) {
         current?.release();
         discard(slot);
         active.delete(id);
@@ -260,6 +265,7 @@ export function createBackend(resources: Resources): Backend {
       const target = client.target(scope);
       const key = scopeKey(scope);
       switchTo(target);
+      if (!scope.lobby) cancelFamily();
       const previous = active.get(slotId(target, scope.lobby));
       if (
         previous?.key === key &&
@@ -271,7 +277,7 @@ export function createBackend(resources: Resources): Backend {
         if (client.remote) cacheNotice(ctx.signal, scope.lobby ? 'LCU' : 'GAME');
         return { unchanged: true, stamp: scope.known_stamp };
       }
-      if (!scope.lobby) replaceMedia(scope);
+      if (!scope.lobby) replaceMedia();
       const { slot, verify: checkListing } = reserve(target, scope, ctx, key);
       const listing = await Listing.open(
         client,
@@ -377,16 +383,27 @@ export function createBackend(resources: Resources): Backend {
         const client = source(ctx);
         const verify = sourceCheck(client, ctx);
         if (!input.champion_skins?.length || !input.classic_skins?.length) throw new Error('请选择两侧的皮肤。');
-        const classic = await client.variant(input, verify.signal);
-        verify();
         const { source_ref, source_stamp, locale } = input;
         const base = { source_ref, source_stamp, locale };
         const first = { ...base, champion: input.champion, skin_ids: input.champion_skins };
-        const second = { ...base, champion: classic.alias, skin_ids: input.classic_skins };
         const ordinary = client.target(first);
+        // 核实经典身份时还没有目录槽位。先响应改选，避免迟到的关联切回旧英雄。
+        cancelFamily();
+        const controller = new AbortController();
+        pendingFamily = { champion: input.champion, controller };
+        const signal = readSignal(verify.signal, controller.signal);
+        let classic: Target;
+        try {
+          classic = await client.variant(input, signal);
+          signal.throwIfAborted();
+          verify();
+        } finally {
+          if (pendingFamily?.controller === controller) pendingFamily = undefined;
+        }
+        const second = { ...base, champion: classic.alias, skin_ids: input.classic_skins };
         client.target(second);
         switchTo(ordinary);
-        replaceMedia(first, second);
+        replaceMedia();
         const a = reserve(ordinary, first, ctx),
           b = reserve(classic, second, ctx);
         const checkBoth = guard(readSignal(a.verify.signal, b.verify.signal), () => {
