@@ -4,8 +4,27 @@ import type { Localized, NameLocales, TrackNames } from './wire-catalog';
 
 export type StoragePaths = { root: string; library: string; output: string };
 export type RememberedClient = Client & { locale?: string };
+/** 仅本机 preselection。文件只给出显示名，读取仍由本次启动的服务按角色授权。 */
+export type Preselection = {
+  id: string;
+  kind: 'game' | 'cdn' | 'locale' | 'output';
+  locale?: string;
+  output?: string;
+  output_error?: ErrorRecord;
+  cdn?: string;
+  game_manifest?: string;
+  lcu_manifest?: string;
+  game_file?: string;
+  lcu_file?: string;
+  bundle_url?: string;
+  error?: ErrorRecord;
+};
+export type SetupRevision = { game: string; storage: string };
 export type Boot = {
   moving?: false;
+  preselection?: Preselection;
+  accepted_preselection?: string;
+  settings_revision?: SetupRevision;
   directories: { desktop: boolean; separator: '/' | '\\' };
   clients: RememberedClient[];
   client: RememberedClient | null;
@@ -24,7 +43,12 @@ export type Boot = {
 };
 export type Moving = { moving: true };
 export type StoragePreview = { moving: boolean; paths: StoragePaths };
-export type StorageChange = { moving?: false; paths: StoragePaths; custom: string };
+export type StorageChange = {
+  moving?: false;
+  paths: StoragePaths;
+  custom: string;
+  settings_revision?: SetupRevision;
+};
 export type SourceChange = StorageChange & { source: LocalSource };
 export type ClientSetup = {
   action: 'client';
@@ -49,7 +73,13 @@ export type Migration = ErrorRecord & {
   total?: number;
 };
 export type LogLevel = 'error' | 'warning' | 'info' | 'debug';
-export type Diagnostics = { level: LogLevel; folder: string; issue: string; issue_type: string };
+export type Diagnostics = {
+  level: LogLevel;
+  folder: string;
+  issue: string;
+  issue_type: string;
+  settings_revision?: string;
+};
 export type PageError = {
   frames: string[];
   name: string;
@@ -122,8 +152,16 @@ export type Favorite = Pick<RawTrack, 'id' | 'source' | 'asset_id' | 'lobby' | '
   mode?: string;
 };
 export type StoredFavorite = Favorite & { scope: FavoriteScope & { library: string } };
-export type Profile = { settings: Partial<Preferences>; favorites: Favorite[]; directory: string };
-export type ProfileUpdate = { settings: Partial<Preferences> } | { favorite: Favorite; active: boolean };
+export type ProfileRevision = Partial<Record<keyof Preferences, string>>;
+export type Profile = {
+  settings: Partial<Preferences>;
+  settings_revision?: ProfileRevision;
+  favorites: Favorite[];
+  directory: string;
+};
+export type ProfileUpdate =
+  | { settings: Partial<Preferences>; settings_revision?: ProfileRevision }
+  | { favorite: Favorite; active: boolean };
 
 export type LibraryQuery = {
   version?: string;

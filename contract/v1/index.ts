@@ -54,6 +54,7 @@ export type Feature =
   | 'bookmarks'
   | 'profile'
   | 'setup'
+  | 'preselection'
   | 'library'
   | 'favorites'
   | 'batch'
@@ -71,6 +72,8 @@ export type Feature =
   | 'gameNames'
   | 'parameters'
   | 'autoSave'
+  /** 本机可在参数读取和试听时保留已经取到的完整 WEM。 */
+  | 'retainWem'
   | 'sharing'
   | 'family'
   | 'classicChampions'
@@ -96,6 +99,8 @@ export interface Capabilities {
     formats: ExportFormat[];
     samples?: SampleFormat[];
     multiple?: boolean;
+    /** 目录导出仅转换 WEM，各种格式始终只写一份 OGG 原件。 */
+    keepOgg?: boolean;
     /** 支持整批预览、命名、独有筛选和 ZIP 下载。 */
     zip?: boolean;
     /** 1.3，独立协商，均依赖 zip。 */
@@ -142,18 +147,28 @@ export type ManifestEntry = { manifest_id: string; version: string };
 export type ManifestPair = { game: ManifestEntry; lcu: ManifestEntry };
 export type ManifestVersions = {
   pairs: (ManifestPair & { channel: 'live' | 'pbe' })[];
+  /** 在线刷新失败。若仍有允许使用的正式服快照则保留，不能沿用过期 PBE。 */
+  stale?: boolean;
 };
 export type ManifestPart = { manifest_id: string } | { file: Uint8Array<ArrayBuffer> };
 /** 省略 LCU 时使用顶层单份输入。成对输入中每个角色独立使用 ID 或文件。 */
 export type ManifestInput = (ManifestPart | { game: ManifestPart; lcu: ManifestPart }) & {
   bundle_url?: string;
 };
+/** 仅本机预选。纠错时保留的文件按相同角色引用，不接受由页面提交的本机路径。 */
+export type StartupPart = ManifestPart | { preselection: string };
+export type StartupManifest =
+  { preselection_id: string } | { game: StartupPart; lcu?: StartupPart; bundle_url?: string };
 /** 顶层身份始终属于 GAME。成对请求必须回传 lcu，source_ref 绑定整个来源。 */
 export type ManifestChoice = ManifestEntry & {
   lcu?: ManifestEntry;
   source_ref: string;
   locales: string[];
   locale?: string;
+  /** 仅按版本启动的预选可带回检测使用的同一份候选。 */
+  versions?: ManifestVersions;
+  stale?: boolean;
+  locale_error?: ErrorRecord;
 };
 export type OpenInput = { source_ref: string; locale?: string; kind?: 'cdn' };
 export type Opened = Omit<LocalSource, 'scope'> & { source_ref: string };
@@ -217,6 +232,8 @@ export interface Backend<Binary = Uint8Array> {
   manifestVersions?(context: CallContext): Promise<ManifestVersions>;
   /** 仅在 riotCdn 声明时调用。检测保留原来源，open 成功后才切换。 */
   inspectManifest?(input: ManifestInput, context: CallContext): Promise<ManifestChoice>;
+  /** 同时声明 preselection 和 riotCdn 时检测启动清单。 */
+  inspectPreselection?(input: StartupManifest, context: CallContext): Promise<ManifestChoice>;
   /** 没有本机 setup 时必需。直接在点击或释放拖放的事件中调用。 */
   chooseSource?(input: ChooseInput, context: CallContext): Promise<SourceChoice | Authorization>;
   continueAction?(
